@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from pathlib import Path
 from typing import Dict, Optional, Sequence, Set
 
 import pandas as pd
+
+from pasc.config.paths import OMOP2OBO_DIR
 
 
 # =============================================================================
@@ -35,12 +36,8 @@ import pandas as pd
 
 OMOP2OBO_VERSION = "v2.0.0"
 
-_MODULE_DIR = Path(__file__).resolve().parent
 DEFAULT_MAPPING_PATH = (
-    _MODULE_DIR
-    / "data"
-    / "omop2obo"
-    / "OMOP2OBO_v2.0.0_N3C_Enclave_CSV_concept_set_expression_items.csv"
+    OMOP2OBO_DIR / "OMOP2OBO_v2.0.0_N3C_Enclave_CSV_concept_set_expression_items.csv"
 )
 
 # Mapping quality categories — ordered from highest to lowest confidence

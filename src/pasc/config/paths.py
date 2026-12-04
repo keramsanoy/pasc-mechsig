@@ -23,6 +23,9 @@ RESULTS_DIR = Path(os.environ.get("PASC_RESULTS_DIR", REPO_ROOT / "results"))
 MAIN_RESULTS_DIR = RESULTS_DIR / "main"
 # Output of scripts/run_lgbm_check.py and scripts/make_lgbm_table.py (thesis Table B.5)
 LGBM_RESULTS_DIR = RESULTS_DIR / "lgbm_robustness"
+# Output of scripts/run_mechanism_ablation.py and scripts/ablation_tests.py (paired ablation,
+# Boruta selection pinned to the main run)
+ABLATION_RESULTS_DIR = RESULTS_DIR / "ablation"
 # Output of scripts/run_calibration.py (thesis 4.6, Table B.11, Figure B.1)
 CALIBRATION_RESULTS_DIR = RESULTS_DIR / "calibration"
 # Output of scripts/run_symptom_groups.py (thesis 4.7, Table B.12)

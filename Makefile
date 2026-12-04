@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm calibration symptom-groups descriptives figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation calibration symptom-groups descriptives figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -31,6 +31,10 @@ tests-paired:     ## paired Wilcoxon + BH for every comparison -> results/main/p
 lgbm:             ## LightGBM robustness check (Table B.5)
 	$(PY) scripts/run_lgbm_check.py
 
+ablation:         ## paired ablation with Boruta held fixed, then its paired statistics -> results/ablation/
+	$(PY) scripts/run_mechanism_ablation.py
+	$(PY) scripts/ablation_tests.py
+
 calibration:      ## calibration of both primary configurations at w0-90
 	PASC_CALIB_CONFIG=baseline_ext $(PY) scripts/run_calibration.py
 	PASC_CALIB_CONFIG=mechsig_all  $(PY) scripts/run_calibration.py
@@ -46,7 +50,7 @@ descriptives:     ## Table 4.1, Table B.1 (db once, for race/ethnicity) and Figu
 figures:          ## Figures 4.2-4.7, B.1 and appendix tables from the result files
 	jupyter nbconvert --execute --to notebook --inplace notebooks/make_thesis_figures.ipynb
 
-all: cohort extract model tests-paired lgbm calibration symptom-groups descriptives figures  ## everything, in order
+all: cohort extract model tests-paired lgbm ablation calibration symptom-groups descriptives figures  ## everything, in order
 
 clean:            ## remove caches (never touches cohort_parquets/ or results/)
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +

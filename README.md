@@ -42,13 +42,16 @@ pasc-mechsig/
 │   │   │                         grid-searched Random Forest, SHAP (Table 3.5)
 │   │   └── calibration.py        calibration measures, recalibration, decision curves (Appendix A.3)
 │   └── analysis/
-│       └── paired.py             paired Wilcoxon + Benjamini–Hochberg for every comparison (§3.8)
+│       ├── paired.py             paired Wilcoxon + Benjamini–Hochberg for every comparison (§3.8)
+│       └── ablation.py           paired ablation with the Boruta selection held fixed (see below)
 ├── scripts/                      entry points, in the order they are run
 │   ├── build_cohort.py           (db)  cohort table
 │   ├── run_main_analysis.py      (db)  7 configurations × 6 windows × 100 repeats  ← Appendix A.5
 │   ├── paired_tests.py                 Tables 4.3, B.2–B.4
 │   ├── run_lgbm_check.py               LightGBM robustness check, Table B.5
 │   ├── make_lgbm_table.py              Table B.5 from the repeats
+│   ├── run_mechanism_ablation.py       paired ablation: baseline-selected columns ± mechanism columns
+│   ├── ablation_tests.py               paired statistics and decomposition for the ablation
 │   ├── run_calibration.py              Table B.11, predictions for Figure B.1
 │   ├── run_symptom_groups.py     (db)  secondary analysis S1, Table B.12
 │   ├── make_table1.py            (db)  Table 4.1, Table B.1
@@ -106,16 +109,52 @@ make extract           # 2. (db) six per-window feature matrices -> cohort_parqu
 make model             # 3. every configuration, 100 repeats each -> results/main/perc97/
 make tests-paired      # 4. paired Wilcoxon + BH -> results/main/perc97/paired_wilcoxon_bh.csv
 make lgbm              # 5. LightGBM check on the same divisions -> results/lgbm_robustness/
-make calibration       # 6. calibration of baseline_ext and mechsig_all at w0-90 -> results/calibration/
-make symptom-groups    # 7. (db once) symptom-group models at w0-90 -> results/symptom_groups/
-make descriptives      # 8. (db once) Table 4.1, Table B.1, Figure 4.1 -> results/descriptives/
-make figures           # 9. Figures 4.2–4.7, B.1 -> results/figures/
+make ablation          # 6. paired ablation with Boruta held fixed, same divisions -> results/ablation/
+make calibration       # 7. calibration of baseline_ext and mechsig_all at w0-90 -> results/calibration/
+make symptom-groups    # 8. (db once) symptom-group models at w0-90 -> results/symptom_groups/
+make descriptives      # 9. (db once) Table 4.1, Table B.1, Figure 4.1 -> results/descriptives/
+make figures           # 10. Figures 4.2–4.7, B.1 -> results/figures/
 ```
 
 `make help` lists the targets; each one is a single `python scripts/<name>.py` call that can
 be run directly. On an LSF cluster, step 3 is launched as one job per window with
-`hpc/submit_window.sh` after copying `hpc/env.sh` to `hpc/env.local.sh` and filling in the
-allocation, queue and conda environment.
+`hpc/submit_window.sh` (and step 6 with `hpc/submit_ablation.sh`) after copying `hpc/env.sh` to
+`hpc/env.local.sh` and filling in the allocation, queue and conda environment.
+
+### Paired ablation: mechanism columns with the Boruta selection held fixed
+
+The main comparison `mechsig_<x> − baseline_<ref>` runs Boruta separately in both configurations,
+so the lift mixes the mechanism columns with Boruta picking *different baseline columns* when the
+mechanism columns are present. `scripts/run_mechanism_ablation.py` separates the two without
+touching `results/main/`. For every window, mechanism configuration and repeat it reuses the
+repeat's split and balanced training sample (seed 42 + 1000·i), takes the Boruta selection the
+main run saved for the mechanism configuration and fits two forests with the identical protocol
+(`pasc.modeling.pipeline.fit_and_evaluate`: median imputation, accuracy-tuned grid search, AUROC
+and AUPRC on the imbalanced test part; every learned step fitted on training rows only):
+
+| arm | columns | Boruta |
+|---|---|---|
+| `base` | the selected columns that belong to the matched baseline configuration | not re-run |
+| `full` | the same baseline columns + the selected mechanism columns (= the original mechanism model) | not re-run |
+
+The `full` arm repeats the original mechanism fit column for column, so its AUROC/AUPRC must equal
+the saved values; the script verifies this per repeat and aborts otherwise. Each row carries
+SHA-256 hashes of the train, balanced-train and test patient IDs and the baseline-column count, and
+`scripts/ablation_tests.py` re-checks from the saved tables that both arms of every pair used
+identical patients and identical baseline columns. It then reports, per repeat and metric,
+
+```
+original lift = mechsig − baseline       (both with their own Boruta; the main comparison)
+ablation lift = full − base              (mechanism columns, selection fixed)
+reselection   = base − baseline          (baseline columns re-picked under the mechanism configuration)
+original lift = ablation lift + reselection
+```
+
+with median, IQR, share of positive repeats, Wilcoxon signed-rank and BH correction (one group of
+six windows per mechanism configuration, AUROC and AUPRC separately, as in `paired_tests.py`).
+Matched baselines: `baseline_ext` for `mechsig_{viral,immuno,endo,all}`, `baseline_ext_no_td` for
+`mechsig_all_no_td`, `baseline_ext_no_eng` for the `_no_eng` variants. Forced engagement controls
+are in the saved selection and in the baseline configuration, so they appear in both arms.
 
 ### What one run of `run_main_analysis.py` does
 
@@ -155,9 +194,10 @@ All are environment variables; the defaults are the thesis settings.
 | `PASC_COHORT_DIR`, `PASC_RESULTS_DIR` | in repo | move the cache and the outputs elsewhere |
 | `OMOP_CDM_SCHEMA` | `CDMPHI` | schema substituted into the SQL at execution time |
 
-`run_lgbm_check.py`, `run_calibration.py` and `run_symptom_groups.py` document their own
-switches in their headers. `PASC_LGBM_EXPECT` and `PASC_TABLE1_EXPECT` (`"168345,2102"`) refuse
-to run on a cache whose size differs from the thesis population.
+`run_lgbm_check.py`, `run_mechanism_ablation.py`, `run_calibration.py` and `run_symptom_groups.py`
+document their own switches in their headers. `PASC_LGBM_EXPECT`, `PASC_ABLATION_EXPECT` and
+`PASC_TABLE1_EXPECT` (`"168345,2102"`) refuse to run on a cache whose size differs from the thesis
+population.
 
 ### Results layout
 
@@ -169,6 +209,10 @@ results/
   main/perc97/all_iterations.csv                          all of the above concatenated
   main/perc97/paired_wilcoxon_bh.csv                      paired tests (scripts/paired_tests.py)
   lgbm_robustness/                                        run_lgbm_check.py, Table B.5
+  ablation/perc97/<window>/strict/ablation_<config>.csv   paired ablation, one row per repeat and arm
+  ablation/perc97/<window>/strict/ablation_columns_<config>.json   baseline / mechanism columns per repeat
+  ablation/perc97/{paired_ablation_wilcoxon_bh,ablation_decomposition,ablation_vs_original}.csv
+                                                          scripts/ablation_tests.py
   calibration/<config>/                                   predictions (patient-level), metrics, summary
   symptom_groups/                                         run_symptom_groups.py
   descriptives/                                           Table 4.1, Table B.1

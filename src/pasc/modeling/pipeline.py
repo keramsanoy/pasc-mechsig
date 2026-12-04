@@ -248,6 +248,11 @@ def boruta_select(X_train, y_train, feature_names, random_state=42,
     return selected_indices, selected_names
 
 
+def _tree_shap_values(model, X):
+    import shap
+    return shap.TreeExplainer(model).shap_values(X)
+
+
 def compute_shap_values(model, X_test, model_type, max_shap_samples=2000):
     """
     Compute SHAP values for a trained model on the test set.
@@ -276,9 +281,21 @@ def compute_shap_values(model, X_test, model_type, max_shap_samples=2000):
             explainer = shap.LinearExplainer(model, masker)
             sv = explainer.shap_values(X_shap)
         else:
-            # Use TreeExplainer for Random Forest
-            explainer = shap.TreeExplainer(model)
-            sv = explainer.shap_values(X_shap)
+            # TreeSHAP is single-threaded and each row is explained independently,
+            # so splitting the rows across workers gives identical values, faster.
+            n_chunks = max(1, min(N_JOBS, X_shap.shape[0]))
+            if n_chunks == 1:
+                sv = _tree_shap_values(model, X_shap)
+            else:
+                from joblib import Parallel, delayed
+                parts = Parallel(n_jobs=n_chunks)(
+                    delayed(_tree_shap_values)(model, chunk)
+                    for chunk in np.array_split(X_shap, n_chunks)
+                )
+                if isinstance(parts[0], list):
+                    sv = [np.concatenate([p[k] for p in parts], axis=0) for k in range(len(parts[0]))]
+                else:
+                    sv = np.concatenate(parts, axis=0)
             # For binary classification, take the positive class
             if isinstance(sv, list) and len(sv) == 2:
                 sv = sv[1]
@@ -287,6 +304,77 @@ def compute_shap_values(model, X_test, model_type, max_shap_samples=2000):
     except Exception as e:
         print(f"  WARNING: SHAP computation failed: {e}")
         return None
+
+
+# ============================================================================
+# Fit + evaluate on an already-selected feature matrix
+# ============================================================================
+
+def fit_and_evaluate(X_train, y_train, X_test, y_test, model_type, seed, compute_shap=True):
+    """
+    Steps 5-9 of :func:`run_single_iteration`: median imputation, scaling (LR only),
+    nested 5-fold grid search, refit, test-set AUROC/AUPRC and optional SHAP.
+
+    Every learned step (imputer, scaler, grid search) is fitted on ``X_train``
+    only. The function is shared by the main pipeline and the paired ablation
+    (pasc.analysis.ablation) so that both fit identically given identical inputs.
+
+    Returns:
+        dict with keys best_params, best_model, y_pred_proba, auroc, auprc,
+        shap_values.
+    """
+    imputer = SimpleImputer(strategy="median")
+    X_train_imp = imputer.fit_transform(X_train)
+    X_test_imp = imputer.transform(X_test)
+
+    if model_type == "LR":
+        # Standardize for LR
+        scaler = StandardScaler()
+        X_gs_train = scaler.fit_transform(X_train_imp)
+        X_gs_test = scaler.transform(X_test_imp)
+        base_model = LogisticRegression(random_state=seed)
+        param_grid = LR_PARAM_GRID
+    else:
+        # Inner model single-threaded to avoid nested parallelism with GridSearchCV
+        base_model = RandomForestClassifier(random_state=seed, n_jobs=1)
+        param_grid = RF_PARAM_GRID
+        X_gs_train = X_train_imp
+        X_gs_test = X_test_imp
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+
+    grid_search = GridSearchCV(
+        estimator=base_model,
+        param_grid=param_grid,
+        scoring="accuracy",
+        cv=cv,
+        n_jobs=N_JOBS,
+        refit=True,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grid_search.fit(X_gs_train, y_train)
+
+    # The grid search already refits the best model on all training data
+    best_model = grid_search.best_estimator_
+
+    y_pred_proba = best_model.predict_proba(X_gs_test)[:, 1]
+    auroc = roc_auc_score(y_test, y_pred_proba)
+    auprc = average_precision_score(y_test, y_pred_proba)
+
+    shap_vals = None
+    if compute_shap:
+        shap_vals = compute_shap_values(best_model, X_gs_test, model_type)
+
+    return {
+        "best_params": grid_search.best_params_,
+        "best_model": best_model,
+        "y_pred_proba": y_pred_proba,
+        "auroc": auroc,
+        "auprc": auprc,
+        "shap_values": shap_vals,
+    }
 
 
 # ============================================================================
@@ -317,6 +405,8 @@ def run_single_iteration(
       5. Nested 5-fold CV grid search
       6. Retrain best model on full balanced training
       7. Evaluate on imbalanced test set
+
+    Steps 5-7 (plus median imputation and SHAP) live in :func:`fit_and_evaluate`.
 
     Args:
         forced_features: list of feature names always retained past Boruta
@@ -366,60 +456,16 @@ def run_single_iteration(
     n_after_boruta = len(sel_names)
     print(f"    Boruta: {n_after_filter} → {n_after_boruta} features selected")
 
-    # 5. Impute for model fitting
-    imputer = SimpleImputer(strategy="median")
-    X_train_imp = imputer.fit_transform(X_train_sel)
-    X_test_imp = imputer.transform(X_test_sel)
-
-    # 6. Grid search with nested 5-fold CV
-    if model_type == "LR":
-        # Standardize for LR
-        scaler = StandardScaler()
-        X_train_scaled = scaler.fit_transform(X_train_imp)
-        X_test_scaled = scaler.transform(X_test_imp)
-
-        base_model = LogisticRegression(random_state=seed)
-        param_grid = LR_PARAM_GRID
-        X_gs_train = X_train_scaled
-        X_gs_test = X_test_scaled
-    else:
-        # Inner model single-threaded to avoid nested parallelism with GridSearchCV
-        base_model = RandomForestClassifier(random_state=seed, n_jobs=1)
-        param_grid = RF_PARAM_GRID
-        X_gs_train = X_train_imp
-        X_gs_test = X_test_imp
-
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
-
-    grid_search = GridSearchCV(
-        estimator=base_model,
-        param_grid=param_grid,
-        scoring="accuracy",
-        cv=cv,
-        n_jobs=N_JOBS,
-        refit=True,
+    # 5-9. Impute, (scale,) grid search, refit, evaluate on imbalanced test set, SHAP
+    fit = fit_and_evaluate(
+        X_train_sel, y_train_bal, X_test_sel, y_test,
+        model_type=model_type, seed=seed, compute_shap=compute_shap,
     )
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        grid_search.fit(X_gs_train, y_train_bal)
-
-    best_params = grid_search.best_params_
+    best_params = fit["best_params"]
+    y_pred_proba = fit["y_pred_proba"]
+    auroc, auprc, shap_vals = fit["auroc"], fit["auprc"], fit["shap_values"]
     print(f"    Best params: {best_params}")
-
-    # 7. The grid search already refits the best model on all training data
-    best_model = grid_search.best_estimator_
-
-    # 8. Evaluate on imbalanced test set
-    y_pred_proba = best_model.predict_proba(X_gs_test)[:, 1]
-    auroc = roc_auc_score(y_test, y_pred_proba)
-    auprc = average_precision_score(y_test, y_pred_proba)
     print(f"    AUROC={auroc:.4f}  AUPRC={auprc:.4f}")
-
-    # 9. SHAP values
-    shap_vals = None
-    if compute_shap:
-        shap_vals = compute_shap_values(best_model, X_gs_test, model_type)
 
     return IterationResult(
         iteration=iteration,
