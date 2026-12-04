@@ -5,8 +5,9 @@ import pytest
 
 from pasc.analysis.ablation import (
     ABLATION_REFERENCE, ablation_decomposition, ablation_groups, ablation_long_to_paired_input,
-    check_reference_nesting, pair_to_rows, run_paired_ablation_iteration, split_selection,
-    summarize_decomposition, verify_pairs,
+    check_against_rf, check_reference_nesting, lgbm_original_groups, lgbm_original_table, lgbm_summary,
+    pair_to_rows, run_paired_ablation_iteration, split_selection, summarize_decomposition, verify_against_rf,
+    summarize_three_arm, three_arm_table, three_arm_wide, verify_baseline_patients, verify_pairs,
 )
 from pasc.analysis.paired import paired_tests
 from pasc.features.enhanced import build_enhanced_model_configs
@@ -155,3 +156,124 @@ def test_ablation_arms_pair_through_paired_tests():
     assert len(out) == 4  # 2 windows x 2 metrics
     assert (out.n_pairs == 20).all() and (out.config_a == "mechsig_all::full").all()
     assert out[out.metric == "AUROC"]["sig_bh_0.05"].all()
+
+
+# ---------------------------------------------------------------------------- LightGBM check
+
+_TINY_LGBM = dict(param_grid={"learning_rate": [0.1], "num_leaves": [7, 15], "min_child_samples": [10]},
+                  max_estimators=60, early_stopping_rounds=5)
+
+
+def _lgbm_pair(iteration=1):
+    X, y, names, ids = _synthetic()
+    selected = ["f_0", "f_1", "f_2", "f_5", "f_7"]
+    baseline_cols = ["f_0", "f_1", "f_4", "f_5", "f_7"]
+    pair = run_paired_ablation_iteration(X, y, names, selected, baseline_cols, iteration=iteration,
+                                         person_ids=ids, model_type="LGBM", forced_features=["f_7"],
+                                         fit_kwargs=_TINY_LGBM)
+    return pair
+
+
+def test_lgbm_arms_share_patients_and_comparator_is_clinical_subset():
+    pair = _lgbm_pair()
+    assert all(pair.checks.values()) and pair.checks["prevalence_filter_passes"]
+    assert pair.base.test_hash == pair.full.test_hash and pair.base.train_bal_hash == pair.full.train_bal_hash
+    assert pair.base.columns == ["f_0", "f_1", "f_5", "f_7"] == pair.full.columns[:4]
+    assert pair.mech_cols == ["f_2"]
+    for arm in (pair.base, pair.full):
+        e = arm.extra
+        assert 1 <= e["best_iteration"] <= 60 and e["tuning_scoring"] == "accuracy"
+        assert {e["learning_rate"], e["min_child_samples"]} == {0.1, 10} and e["num_leaves"] in (7, 15)
+        assert 0 <= e["cv_accuracy"] <= 1 and 0 <= e["cv_auroc"] <= 1 and 0 <= e["cv_auprc"] <= 1
+    # deterministic given the split seed
+    again = _lgbm_pair()
+    assert (again.full.auroc, again.full.auprc, again.base.auprc) == (pair.full.auroc, pair.full.auprc,
+                                                                       pair.base.auprc)
+
+
+def test_lgbm_matches_rf_pair_and_cross_check_catches_drift():
+    lg = _lgbm_pair()
+    X, y, names, ids = _synthetic()
+    rf = run_paired_ablation_iteration(X, y, names, ["f_0", "f_1", "f_2", "f_5", "f_7"],
+                                       ["f_0", "f_1", "f_4", "f_5", "f_7"], iteration=1, person_ids=ids,
+                                       model_type="LGBM", fit_kwargs=_TINY_LGBM)  # stands in for the RF pair
+    rf_rows = {r["arm"]: r for r in pair_to_rows(rf, window="w0_90", config="mechsig_all",
+                                                 reference="baseline_ext")}
+    rf_cols = dict(baseline_cols=rf.baseline_cols, mech_cols=rf.mech_cols)
+    assert all(check_against_rf(lg, rf_rows, rf_cols).values())
+    bad = check_against_rf(lg, rf_rows, dict(baseline_cols=["f_0"], mech_cols=rf.mech_cols))
+    assert not bad["rf_baseline_cols_match"]
+
+    lg_df = pd.DataFrame(pair_to_rows(lg, window="w0_90", config="mechsig_all", reference="baseline_ext"))
+    rf_df = pd.DataFrame(list(rf_rows.values()))
+    key = ("w0_90", "mechsig_all", 1)
+    rec = {key: dict(baseline_cols=lg.baseline_cols, mech_cols=lg.mech_cols)}
+    assert verify_against_rf(lg_df, rf_df, rec, rec).ok.all()
+    rf_df.loc[rf_df.arm == "base", "test_hash"] = "x"
+    with pytest.raises(AssertionError):
+        verify_against_rf(lg_df, rf_df, rec, rec)
+
+
+def test_lgbm_summary_has_per_arm_medians():
+    _, abl = _tables()
+    abl["n_cols"] = np.where(abl.arm == "full", 8, 5)
+    pt = paired_tests(ablation_long_to_paired_input(abl), groups=ablation_groups(["mechsig_all"]),
+                      windows=["w0_90", "w60_90"])
+    s = lgbm_summary(abl, pt)
+    assert len(s) == 4 and (s.variant == "plain").all() and (s.reference_config == "baseline_ext").all()
+    assert (s.augmented_median_n_features == 8).all() and (s.comparator_median_n_features == 5).all()
+    assert (s.augmented_median_AUROC > s.comparator_median_AUROC).all()
+    assert (s.hyperparameter_policy == "retune_per_arm").all()
+
+
+def test_lgbm_own_selection_baseline_decomposition():
+    _, abl = _tables()
+    abl["model"] = "LGBM"
+    abl["test_hash"], abl["train_bal_hash"] = "t", "b"
+    rng = np.random.default_rng(1)
+    full = abl[abl.arm == "full"]
+    own = full.assign(config="baseline_ext", arm="full",
+                      auroc=full.auroc - 0.01 + rng.normal(0, 0.001, len(full)))
+    own["auprc"] = own.auroc / 8
+    allrows = pd.concat([abl, own], ignore_index=True)
+    assert verify_baseline_patients(allrows).ok.all()
+    d = ablation_decomposition(lgbm_original_table(allrows), abl, model="LGBM")
+    assert len(d) == 40 and np.allclose(d.auroc_identity_residual, 0)
+    assert abs(d.auroc_original_lift.median() - 0.01) < 0.003
+    out = paired_tests(ablation_long_to_paired_input(allrows), groups=lgbm_original_groups(["mechsig_all"]),
+                       windows=["w0_90", "w60_90"])
+    assert set(out.group) == {"original_plain", "reselection_plain"} and len(out) == 8
+    bad = allrows.copy()
+    bad.loc[bad.config == "baseline_ext", "test_hash"] = "x"
+    with pytest.raises(AssertionError):
+        verify_baseline_patients(bad)
+
+
+def _three_arm_inputs():
+    main, abl = _tables()
+    abl["seed"] = 42 + 1000 * abl.iteration
+    abl["test_hash"] = "h"
+    abl["n_cols"] = np.where(abl.arm == "full", 8, 5)
+    dec = ablation_decomposition(main, abl)
+    own = main[main.config == "baseline_ext"].assign(seed=lambda d: 42 + 1000 * d.iteration,
+                                                    n_clinical_own=7, test_hash="h")
+    return dec, abl, own
+
+
+def test_three_arm_table_identity_checks_and_summary():
+    dec, abl, own = _three_arm_inputs()
+    t = three_arm_table(dec, abl, own, "RF")
+    assert len(t) == 40 and np.allclose(t.auroc_total, t.auroc_mechanism + t.auroc_feature_choice, atol=1e-12)
+    s = summarize_three_arm(t)
+    assert len(s) == 2 * 2 * 3 and (s.bh_group_size == 2).all()
+    assert abs(s[(s.metric == "AUROC") & (s.quantity == "mechanism")]["median"].median() - 0.02) < 0.003
+    w = three_arm_wide(s)
+    assert len(w) == 2 and "AUPRC_total_p_bh" in w.columns and "AUPRC_median_own" in w.columns
+    bad = own.copy()
+    bad.loc[bad.index[0], "test_hash"] = "x"
+    with pytest.raises(AssertionError):
+        three_arm_table(dec, abl, bad, "RF")
+    off = own.copy()
+    off.loc[off.index[0], "auroc"] += 0.01
+    with pytest.raises(AssertionError):
+        three_arm_table(dec, abl, off, "RF")

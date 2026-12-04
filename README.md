@@ -156,6 +156,36 @@ Matched baselines: `baseline_ext` for `mechsig_{viral,immuno,endo,all}`, `baseli
 `mechsig_all_no_td`, `baseline_ext_no_eng` for the `_no_eng` variants. Forced engagement controls
 are in the saved selection and in the baseline configuration, so they appear in both arms.
 
+**LightGBM robustness check** (`make ablation-lgbm`, i.e. `run_mechanism_ablation.py --estimator lgbm`
+then `ablation_tests.py --estimator lgbm`). It repeats the fixed-selection comparison for
+`mechsig_all`, `_no_td` and `_no_eng` in all six windows with LightGBM 4.6.0 in place of the forest.
+Everything else is the RF's: the same split seeds, the same balanced training sample, median
+imputation fitted on it, and the RF's pinned Boruta selection. The augmented arm (`full`) gets every
+selected column; the comparator (`base`) gets the clinical columns of that same selection. Neither
+the filter nor Boruta is re-run. Each arm is re-tuned independently, as in the RF ablation. Tuning
+uses 5-fold stratified CV on the balanced training rows only, over
+`learning_rate {0.02, 0.05, 0.1}` × `num_leaves {15, 31, 63}` × `min_child_samples {10, 20, 50}`,
+scored on accuracy like the RF, with mean CV AUROC and AUPRC logged alongside. Each inner fit grows
+up to 2000 trees and stops early after 50 rounds without log-loss gain on its validation fold. The
+final model is refit with the rounded mean of the winning cell's fold best iterations (written as
+`best_iteration`). Fixed settings: `subsample` 0.8, `subsample_freq` 1, `colsample_bytree` 0.8,
+`deterministic=True`, `random_state` = split seed. Every pair is checked against the RF ablation pair
+(same test and balanced-training patients, comparator columns equal to the RF comparator's), and the
+run aborts on a mismatch. The RF ablation must therefore exist first. Outputs go to
+`results/ablation_lgbm/perc97/`: per-split `ablation_<config>.csv`, `rf_crosscheck.csv`, and
+`paired_ablation_wilcoxon_bh.csv` with per-arm medians, the median paired difference with its IQR,
+share positive, Wilcoxon and BH (within variant × metric, over windows). Package versions and
+settings are in `manifests/manifest_<windows>_<configs>.json`, one per run.
+
+**Three-arm decomposition for both estimators** (`make decomposition`, fits nothing). Per split it
+puts side by side the clinical model on its own Boruta selection (RF: the main `baseline_ext*` run;
+LightGBM: the same configurations fitted with `--estimator lgbm`), the matched comparator and the
+augmented model, and splits total = augmented − own into mechanism (augmented − comparator) and
+feature choice (comparator − own), checking the identity to 1e-12 and that all arms share one test
+set. The main run stores no patient IDs, so the RF own-selection test sets are recomputed from labels
+and seed and compared with the ablation's hashes (`baseline_patient_check.csv`). Outputs go to
+`results/ablation/perc97/decomposition/`. Nothing in `results/main/` or `results/ablation/` is touched.
+
 ### What one run of `run_main_analysis.py` does
 
 For every window in `FEATURE_WINDOWS` (w0-21, w0-30, w0-60, w0-90, w30-60, w60-90) the script
@@ -213,6 +243,8 @@ results/
   ablation/perc97/<window>/strict/ablation_columns_<config>.json   baseline / mechanism columns per repeat
   ablation/perc97/{paired_ablation_wilcoxon_bh,ablation_decomposition,ablation_vs_original}.csv
                                                           scripts/ablation_tests.py
+  ablation_lgbm/perc97/                                   LightGBM check of the ablation (same layout,
+                                                          plus rf_crosscheck.csv)
   calibration/<config>/                                   predictions (patient-level), metrics, summary
   symptom_groups/                                         run_symptom_groups.py
   descriptives/                                           Table 4.1, Table B.1

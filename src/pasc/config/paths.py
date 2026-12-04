@@ -26,6 +26,9 @@ LGBM_RESULTS_DIR = RESULTS_DIR / "lgbm_robustness"
 # Output of scripts/run_mechanism_ablation.py and scripts/ablation_tests.py (paired ablation,
 # Boruta selection pinned to the main run)
 ABLATION_RESULTS_DIR = RESULTS_DIR / "ablation"
+# Output of scripts/run_mechanism_ablation.py --estimator lgbm (LightGBM robustness check of the
+# paired ablation: same pinned selection, splits and balanced samples as the RF ablation)
+ABLATION_LGBM_RESULTS_DIR = RESULTS_DIR / "ablation_lgbm"
 # Output of scripts/run_calibration.py (thesis 4.6, Table B.11, Figure B.1)
 CALIBRATION_RESULTS_DIR = RESULTS_DIR / "calibration"
 # Output of scripts/run_symptom_groups.py (thesis 4.7, Table B.12)

@@ -49,14 +49,50 @@ VERIFICATION WRITTEN WITH EVERY ROW
 OUTPUT  results/ablation/perc97/<window>/strict/
   ablation_<config>.csv            one row per (repeat, arm)
   ablation_columns_<config>.json   baseline / mechanism columns per repeat
-  manifest.json                    inputs, versions, checks
+  ../../manifests/manifest_<windows>_<configs>.json   inputs, versions, checks, repeats fitted;
+                                   one file per run (older runs wrote a single manifest.json)
 
 Then run scripts/ablation_tests.py for the paired statistics (Wilcoxon + BH) and the decomposition.
 
+LIGHTGBM ROBUSTNESS CHECK  (--estimator lgbm, or PASC_ABLATION_ESTIMATOR=lgbm)
+-------------------------
+The same paired design with LightGBM (LGBMClassifier, lightgbm 4.6.0) in place of the forest:
+same split seeds, same balanced training sample, same median imputation, the SAME pinned RF
+Boruta selection of mechsig_all / _no_td / _no_eng. Arms: full = augmented (all selected
+columns), base = comparator (the clinical columns of that same selection; no reselection).
+Neither the prevalence filter nor Boruta is re-run; re-applying the filter to the pinned columns
+on the balanced sample is checked to drop nothing.
+
+  tuning      5-fold StratifiedKFold(shuffle, seed) on the balanced training rows only,
+              grid learning_rate {0.02,0.05,0.1} x num_leaves {15,31,63} x min_child_samples
+              {10,20,50}; up to 2000 trees with early stopping (50 rounds, binary log-loss) on
+              the inner validation fold; the cell with the best mean inner-fold ACCURACY wins
+              (as the RF's GridSearchCV); mean inner-fold AUROC/AUPRC are recorded
+  refit       all balanced training rows, n_estimators = rounded mean of the winning cell's
+              five inner-fold best iterations (written as best_iteration)
+  fixed       subsample 0.8, subsample_freq 1, colsample_bytree 0.8, deterministic=True,
+              random_state=seed, n_jobs as the RF (ANTONY_N_JOBS, 1 inside workers)
+  policy      hyperparameters RE-TUNED in each arm, as the RF ablation's base arm is
+  checks      per repeat, abort on failure: both arms share the test and balanced-training
+              patients; those equal the RF ablation's; the comparator columns are the clinical
+              prefix-subset of the augmented columns and equal the RF comparator's columns
+              (results/ablation/.../ablation_columns_<config>.json, which must exist)
+  baselines   baseline_ext / _no_td / _no_eng fitted on their OWN pinned RF selection
+              (features_<baseline>_RF.json), same splits, samples and tuning; one row per repeat
+              (arm "full", arm_role clinical_own_selection). With them ablation_tests.py splits the
+              LightGBM original lift (mechsig - baseline, own selections) into ablation lift +
+              reselection, as for the RF
+  output      results/ablation_lgbm/perc97/<window>/strict/ablation_<config>.csv (+ columns json),
+              manifests/manifest_<windows>_<configs>.json (one per run);
+              then: python scripts/ablation_tests.py --estimator lgbm
+
 ENVIRONMENT
 -----------
+  PASC_ABLATION_ESTIMATOR rf (default) or lgbm; the --estimator flag overrides it
   PASC_ABLATION_WINDOWS   default all six: "w0_21,w0_30,w0_60,w0_90,w30_60,w60_90"
   PASC_ABLATION_CONFIGS   default every key of pasc.analysis.ablation.ABLATION_REFERENCE
+                          (lgbm: mechsig_all, mechsig_all_no_td, mechsig_all_no_eng and the own-selection
+                          baselines baseline_ext, baseline_ext_no_td, baseline_ext_no_eng)
   PASC_ABLATION_WORKERS   default min(15, LSB_DJOB_NUMPROC-1)
   PASC_ABLATION_MAX_ITERS=n   first n repeats only (timing probe; writes to _smoke/)
   PASC_ABLATION_STRICT    default 1: abort when the full arm does not reproduce the original repeat
@@ -74,33 +110,44 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 # repeats, so every worker must stay single-threaded.
 os.environ.setdefault("ANTONY_N_JOBS", "1")
 
+import argparse
 import csv
+import hashlib
+import importlib.metadata
 import json
 import sys
 import time
 from datetime import datetime
 
-import joblib
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pyarrow_pq
-import sklearn
 from joblib import Parallel, delayed
 
 import _bootstrap  # noqa: E402,F401  (makes `pasc` importable from a plain clone)
-from pasc.config.paths import REPO_ROOT, COHORT_DIR as _COHORT_DIR, MAIN_RESULTS_DIR, ABLATION_RESULTS_DIR  # noqa: E402
+from pasc.config.paths import (  # noqa: E402
+    REPO_ROOT, COHORT_DIR as _COHORT_DIR, MAIN_RESULTS_DIR, ABLATION_RESULTS_DIR, ABLATION_LGBM_RESULTS_DIR,
+)
 from pasc.features.enhanced import build_enhanced_model_configs  # noqa: E402
+from pasc.modeling import pipeline as _pipeline  # noqa: E402
 from pasc.modeling.pipeline import RF_PARAM_GRID  # noqa: E402
 from pasc.analysis.ablation import (  # noqa: E402
-    ABLATION_REFERENCE, ABLATION_ROW_COLUMNS, check_reference_nesting, pair_to_rows,
-    run_paired_ablation_iteration,
+    ABLATION_REFERENCE, ABLATION_ROW_COLUMNS, ARM_ROLE, BASELINE_ARM_ROLE, HYPERPARAM_POLICY, LGBM_BASELINES,
+    LGBM_MECH_OF_BASELINE, LGBM_ROW_COLUMNS, LGBM_VARIANTS, check_against_rf, check_patients_against,
+    check_reference_nesting, pair_to_rows, run_paired_ablation_iteration,
 )
 
 BASE = str(REPO_ROOT)
 
 # ----------------------------------------------------------------------------- configuration
+_ap = argparse.ArgumentParser(description="Paired ablation with the Boruta selection pinned to the main run")
+_ap.add_argument("--estimator", choices=("rf", "lgbm"),
+                 default=os.environ.get("PASC_ABLATION_ESTIMATOR", "rf").strip().lower())
+ESTIMATOR = _ap.parse_args().estimator
+
 COHORT_MODE = "strict"
-MODEL_TYPE = "RF"
+SELECTION_MODEL = "RF"                                 # the pinned selection is always the RF's
+MODEL_TYPE = "LGBM" if ESTIMATOR == "lgbm" else "RF"   # the estimator fitted in both arms
 N_ITERATIONS = 100
 RANDOM_STATE_BASE = 42
 BORUTA_PERC = 97
@@ -109,15 +156,19 @@ ALL_WINDOWS = ["w0_21", "w0_30", "w0_60", "w0_90", "w30_60", "w60_90"]
 
 COHORT_DIR = str(_COHORT_DIR)
 RF_RESULTS_DIR = os.path.join(str(MAIN_RESULTS_DIR), f"perc{BORUTA_PERC}")
-OUT_DIR = os.path.join(str(ABLATION_RESULTS_DIR), f"perc{BORUTA_PERC}")
+RF_ABLATION_DIR = os.path.join(str(ABLATION_RESULTS_DIR), f"perc{BORUTA_PERC}")   # RF pairs (lgbm cross-check)
+OUT_DIR = os.path.join(str(ABLATION_LGBM_RESULTS_DIR if MODEL_TYPE == "LGBM" else ABLATION_RESULTS_DIR),
+                       f"perc{BORUTA_PERC}")
+ROW_COLUMNS = LGBM_ROW_COLUMNS if MODEL_TYPE == "LGBM" else ABLATION_ROW_COLUMNS
+_known = {**LGBM_VARIANTS, **LGBM_BASELINES} if MODEL_TYPE == "LGBM" else ABLATION_REFERENCE
 
 WINDOWS = [w.strip() for w in os.environ.get("PASC_ABLATION_WINDOWS", ",".join(ALL_WINDOWS)).split(",") if w.strip()]
 CONFIGS = [c.strip() for c in
-           os.environ.get("PASC_ABLATION_CONFIGS", ",".join(ABLATION_REFERENCE)).split(",") if c.strip()]
-_unknown = [c for c in CONFIGS if c not in ABLATION_REFERENCE]
+           os.environ.get("PASC_ABLATION_CONFIGS", ",".join(_known)).split(",") if c.strip()]
+_unknown = [c for c in CONFIGS if c not in _known]
 if _unknown:
-    raise SystemExit(f"PASC_ABLATION_CONFIGS has no matched baseline for: {_unknown}. "
-                     f"Known: {sorted(ABLATION_REFERENCE)}")
+    raise SystemExit(f"PASC_ABLATION_CONFIGS not available for estimator {ESTIMATOR}: {_unknown}. "
+                     f"Known: {sorted(_known)}")
 
 STRICT = os.environ.get("PASC_ABLATION_STRICT", "1") == "1"
 REPRO_TOL = float(os.environ.get("PASC_ABLATION_REPRO_TOL", "1e-6"))
@@ -204,17 +255,34 @@ def load_rf_iterations(window, config):
         die(f"missing RF reference: {path}")
     d = pd.read_csv(path)
     if "model" in d.columns:
-        d = d[d["model"] == MODEL_TYPE]
+        d = d[d["model"] == SELECTION_MODEL]
     return {int(r.iteration): r for r in d.itertuples()}
 
 
 def load_rf_selections(window, config):
-    path = os.path.join(rf_dir(window), f"features_{config}_{MODEL_TYPE}.json")
+    path = os.path.join(rf_dir(window), f"features_{config}_{SELECTION_MODEL}.json")
     if not os.path.exists(path):
         die(f"missing RF selections: {path}")
     with open(path) as fh:
         records = json.load(fh)
     return {int(r["iteration"]): list(r["selected_features"]) for r in records}
+
+
+def load_rf_ablation(window, config):
+    """RF ablation pairs and column records of one (window, config), for the LightGBM cross-check."""
+    d = os.path.join(RF_ABLATION_DIR, window, COHORT_MODE)
+    rows_path = os.path.join(d, f"ablation_{config}.csv")
+    cols_path = os.path.join(d, f"ablation_columns_{config}.json")
+    for p in (rows_path, cols_path):
+        if not os.path.exists(p):
+            die(f"missing RF ablation output {p}: run the RF ablation first "
+                f"(the LightGBM check compares every pair with it)")
+    rows = {}
+    for r in pd.read_csv(rows_path).to_dict("records"):
+        rows.setdefault(int(r["iteration"]), {})[r["arm"]] = r
+    with open(cols_path) as fh:
+        cols = {int(r["iteration"]): r for r in json.load(fh)}
+    return rows, cols
 
 
 # ----------------------------------------------------------------------------- driver helpers
@@ -258,7 +326,10 @@ def _worker(X, y, ids, feature_names, selected, baseline_cols, iteration, forced
 # ----------------------------------------------------------------------------- one (window, config)
 def run_config(wd, config):
     window, df, configs = wd["window"], wd["df"], wd["configs"]
-    reference = ABLATION_REFERENCE[config]
+    # LightGBM own-selection baselines: the whole config counts as "baseline", so the pinned selection
+    # has no mechanism part and the two arms coincide (one fit, written once as arm "full").
+    is_own_baseline = MODEL_TYPE == "LGBM" and config in LGBM_BASELINES
+    reference = config if is_own_baseline else ABLATION_REFERENCE[config]
 
     base_cols_all = check_reference_nesting(configs, config, reference)
     cfg_cols = [c for c in configs[config] if c in df.columns]
@@ -281,6 +352,7 @@ def run_config(wd, config):
     iterations = list(range(1, N_ITER_RUN + 1))
     done = _done_iterations(out_path)
     todo = [i for i in iterations if i not in done]
+    RUN_COUNTS[out_path] = dict(fitted_this_run=len(todo), on_disk_before=len(done))
     print(f"\n[{window}/{config} vs {reference}] {len(cfg_cols)} config columns, "
           f"{len(base_cols_all)} baseline columns | {len(todo)} of {len(iterations)} repeats to run "
           f"({len(done)} on disk) | {WORKERS} workers", flush=True)
@@ -321,8 +393,16 @@ def run_config(wd, config):
             die(f"{window}/{config} repeat {i}: saved selection is not in builder column order; "
                 f"the full arm could not reproduce the original fit")
 
+    # patients are checked against the RF ablation pair of the same split (for a baseline: of its
+    # matched mechanism configuration)
+    rf_abl_rows, rf_abl_cols = (load_rf_ablation(window, LGBM_MECH_OF_BASELINE.get(config, config))
+                                if MODEL_TYPE == "LGBM" else ({}, {}))
+    for i in todo if MODEL_TYPE == "LGBM" else ():
+        if i not in rf_abl_rows or "full" not in rf_abl_rows[i] or i not in rf_abl_cols:
+            die(f"{window}/{config} repeat {i}: missing from the RF ablation output")
+
     fh = open(out_path, "a" if SKIP_EXISTING else "w", newline="")
-    writer = csv.DictWriter(fh, fieldnames=ABLATION_ROW_COLUMNS)
+    writer = csv.DictWriter(fh, fieldnames=ROW_COLUMNS)
     if fh.tell() == 0:
         writer.writeheader()
         fh.flush()
@@ -338,12 +418,32 @@ def run_config(wd, config):
         tasks = (delayed(_worker)(X, y, ids, feature_names, rf_sel[i], base_cols_all, i, forced) for i in todo)
         for pair in _make_parallel(WORKERS)(tasks):
             i = pair.iteration
+            is_rf = MODEL_TYPE == "RF"
             rows = pair_to_rows(pair, window=window, config=config, reference=reference, mode=COHORT_MODE,
                                 boruta_perc=BORUTA_PERC, model_type=MODEL_TYPE,
-                                orig_auroc=float(rf_rows[i].auroc), orig_auprc=float(rf_rows[i].auprc),
+                                orig_auroc=float(rf_rows[i].auroc) if is_rf else None,
+                                orig_auprc=float(rf_rows[i].auprc) if is_rf else None,
                                 repro_tol=REPRO_TOL)
             full_row = next(r for r in rows if r["arm"] == "full")
-            if not full_row["reproduces_original"]:
+            if is_own_baseline:
+                rows = [full_row]
+                rf_checks = check_patients_against(pair, rf_abl_rows[i]["full"])
+                if not all(rf_checks.values()) or pair.mech_cols:
+                    die(f"{window}/{config} repeat {i}: own-selection baseline fails its checks: {rf_checks}, "
+                        f"mechanism columns {pair.mech_cols}")
+                full_row.update(rf_checks, variant=LGBM_BASELINES[config], arm_role=BASELINE_ARM_ROLE,
+                                hyperparameter_policy=HYPERPARAM_POLICY)
+            elif not is_rf:
+                # The LightGBM full arm is not the original RF model, so there is nothing to reproduce;
+                # instead every pair must match the RF ablation pair (patients and columns).
+                rf_checks = check_against_rf(pair, rf_abl_rows[i], rf_abl_cols[i])
+                if not all(rf_checks.values()):
+                    die(f"{window}/{config} repeat {i}: LightGBM pair does not match the RF ablation pair: "
+                        f"{[k for k, v in rf_checks.items() if not v]}")
+                for r in rows:
+                    r.update(rf_checks, variant=LGBM_VARIANTS[config], arm_role=ARM_ROLE[r["arm"]],
+                             hyperparameter_policy=HYPERPARAM_POLICY)
+            elif not full_row["reproduces_original"]:
                 mismatches.append((i, full_row["abs_diff_orig_auroc"], full_row["abs_diff_orig_auprc"]))
                 if STRICT:
                     die(f"{window}/{config} repeat {i}: full arm AUROC={pair.full.auroc:.6f} / "
@@ -362,10 +462,14 @@ def run_config(wd, config):
             elapsed = time.time() - t0
             eta = elapsed / n_done * (len(todo) - n_done)
             base_s = f"{pair.base.auroc:.4f}/{pair.base.auprc:.4f}" if pair.base is not None else "   --   "
+            if is_rf:
+                status = f"repro {'ok' if full_row['reproduces_original'] else 'MISMATCH'}"
+            else:
+                status = (f"rf-check ok | trees {pair.full.extra.get('best_iteration')}/"
+                          f"{pair.base.extra.get('best_iteration') if pair.base is not None else '-'}")
             print(f"  [{window}/{config}] rep {i:>3} | base {base_s} | full {pair.full.auroc:.4f}/"
                   f"{pair.full.auprc:.4f} | dAUROC={pair.d_auroc:+.4f} dAUPRC={pair.d_auprc:+.4f} | "
-                  f"cols {len(pair.baseline_cols)}+{len(pair.mech_cols)} | "
-                  f"repro {'ok' if full_row['reproduces_original'] else 'MISMATCH'} | "
+                  f"cols {len(pair.baseline_cols)}+{len(pair.mech_cols)} | {status} | "
                   f"{n_done}/{len(todo)}, {_fmt_eta(elapsed)} elapsed, eta {_fmt_eta(eta)}", flush=True)
     except KeyboardInterrupt:
         print(f"\n  interrupted -- {n_done} repeats written to {os.path.relpath(out_path, BASE)}; rerun to resume",
@@ -382,6 +486,64 @@ def run_config(wd, config):
     return out_path
 
 
+def package_versions():
+    out = dict(python=sys.version.split()[0])
+    for dist in ("lightgbm", "scikit-learn", "Boruta", "numpy", "pandas", "joblib"):
+        try:
+            out[dist.lower().replace("-", "_")] = importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            out[dist.lower().replace("-", "_")] = None
+    return out
+
+
+def estimator_detail():
+    if MODEL_TYPE == "RF":
+        return dict(
+            param_grid=RF_PARAM_GRID,
+            gridsearch=dict(scoring="accuracy", cv="StratifiedKFold(5, shuffle=True, random_state=seed)",
+                            refit=True),
+            estimator="RandomForestClassifier(random_state=seed, n_jobs=1) via "
+                      "pasc.modeling.pipeline.fit_and_evaluate",
+        )
+    return dict(
+        param_grid=_pipeline.LGBM_PARAM_GRID,
+        fixed_params=_pipeline.LGBM_FIXED_PARAMS,
+        tuning=dict(scoring=_pipeline.LGBM_TUNING_SCORING,
+                    cv="StratifiedKFold(5, shuffle=True, random_state=seed) on the balanced training rows",
+                    max_estimators=_pipeline.LGBM_MAX_ESTIMATORS,
+                    early_stopping_rounds=_pipeline.LGBM_EARLY_STOPPING_ROUNDS,
+                    early_stopping_metric=_pipeline.LGBM_EARLY_STOPPING_METRIC,
+                    early_stopping_on="inner validation fold",
+                    also_logged=["cv_auroc", "cv_auprc"],
+                    refit_rule=_pipeline.LGBM_REFIT_RULE),
+        estimator=f"LGBMClassifier(random_state=seed, n_jobs={_pipeline.N_JOBS}, **fixed_params) via "
+                  "pasc.modeling.pipeline.fit_and_evaluate_lgbm",
+        hyperparameter_policy=HYPERPARAM_POLICY,
+        hyperparameter_policy_note="comparator (base) re-tuned independently, as the RF ablation's base arm",
+        arms=dict(full="augmented: every column of the RF Boruta selection",
+                  base="comparator: the clinical (matched-baseline) columns of that same selection"),
+        rf_ablation_dir=os.path.relpath(RF_ABLATION_DIR, BASE),
+    )
+
+
+RUN_COUNTS = {}   # out_path -> repeats fitted by this run / already on disk
+
+
+def manifest_path():
+    """One manifest per (windows, configs) run, so parallel per-window jobs never overwrite each other."""
+    cfg = "+".join(CONFIGS) if len(CONFIGS) <= 3 else (
+        f"{len(CONFIGS)}configs_{hashlib.sha256(','.join(CONFIGS).encode()).hexdigest()[:8]}")
+    return os.path.join(OUT_DIR, "manifests", f"manifest_{'+'.join(WINDOWS)}_{cfg}.json")
+
+
+def _rows_on_disk(path):
+    try:
+        d = pd.read_csv(path, usecols=["arm"])
+        return int((d.arm == "full").sum())
+    except Exception:
+        return None
+
+
 def write_manifest(window_detail, paths):
     manifest = dict(
         timestamp=datetime.now().isoformat(timespec="seconds"),
@@ -389,31 +551,38 @@ def write_manifest(window_detail, paths):
         purpose="Paired ablation: baseline-selected columns alone vs. plus selected mechanism columns, "
                 "same split and balanced sample, Boruta selection pinned to the main run",
         windows=WINDOWS,
-        configs={c: dict(reference=ABLATION_REFERENCE[c]) for c in CONFIGS},
-        cohort_mode=COHORT_MODE, model=MODEL_TYPE,
+        configs={c: dict(reference=ABLATION_REFERENCE.get(c, f"{c} (own selection, LightGBM baseline)"))
+                 for c in CONFIGS},
+        cohort_mode=COHORT_MODE, model=MODEL_TYPE, estimator_flag=ESTIMATOR,
         n_iterations=N_ITER_RUN, random_state_base=RANDOM_STATE_BASE, seed_formula="42 + iteration * 1000",
         selection_source="pinned to features_<config>_RF.json of results/main (never re-run)",
         boruta_perc=BORUTA_PERC,
-        param_grid=RF_PARAM_GRID,
-        gridsearch=dict(scoring="accuracy", cv="StratifiedKFold(5, shuffle=True, random_state=seed)", refit=True),
-        estimator="RandomForestClassifier(random_state=seed, n_jobs=1) via pasc.modeling.pipeline.fit_and_evaluate",
+        **estimator_detail(),
         calendar_drop_cols=CALENDAR_DROP_COLS,
         strict_reproduction=STRICT, reproduction_tolerance=REPRO_TOL,
         workers=WORKERS,
-        versions=dict(python=sys.version.split()[0], scikit_learn=sklearn.__version__,
-                      joblib=joblib.__version__, numpy=np.__version__, pandas=pd.__version__),
+        versions=package_versions(),
         rf_reference_dir=os.path.relpath(RF_RESULTS_DIR, BASE),
         windows_detail=window_detail,
         outputs=[os.path.relpath(p, BASE) for p in paths],
+        repeats=({os.path.relpath(p, BASE): dict(**RUN_COUNTS.get(p, {}), on_disk_after=_rows_on_disk(p))
+                  for p in paths}),
         notes=[
             "Neither arm reruns the prevalence filter or Boruta: the pinned selection passed both on "
             "this exact balanced training sample in the main run.",
-            "The full arm equals the original mechanism model (same columns, order, seed, grid); "
-            "reproduces_original records whether its AUROC/AUPRC matched within tolerance.",
+            ("The full arm equals the original mechanism model (same columns, order, seed, grid); "
+             "reproduces_original records whether its AUROC/AUPRC matched within tolerance."
+             if MODEL_TYPE == "RF" else
+             "LightGBM: every pair was checked against the RF ablation pair (test and balanced-training "
+             "patients, comparator and mechanism columns); re-applying the prevalence filter to the "
+             "pinned columns dropped nothing."),
             "Patient hashes are SHA-256 over the sorted person_ids of the rows each arm was fitted on.",
+            "repeats: fitted_this_run = 0 with on_disk_after = 100 means the manifest was written by a "
+            "resume pass that fitted nothing (the rows come from an earlier run with the same settings).",
         ],
     )
-    path = os.path.join(OUT_DIR, "manifest.json")
+    path = manifest_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(manifest, f, indent=2, default=str)
     print(f"\nManifest: {os.path.relpath(path, BASE)}", flush=True)
@@ -422,8 +591,13 @@ def write_manifest(window_detail, paths):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print("=" * 78)
-    print("PAIRED MECHANISM ABLATION (Boruta selection pinned to the main run)")
+    print(f"PAIRED MECHANISM ABLATION (Boruta selection pinned to the main run) | estimator {MODEL_TYPE}")
     print("=" * 78)
+    print(f"  versions  : {package_versions()}")
+    if MODEL_TYPE == "LGBM":
+        print(f"  tuning    : {_pipeline.LGBM_PARAM_GRID}, scoring {_pipeline.LGBM_TUNING_SCORING}, "
+              f"<= {_pipeline.LGBM_MAX_ESTIMATORS} trees, early stop {_pipeline.LGBM_EARLY_STOPPING_ROUNDS} "
+              f"({_pipeline.LGBM_EARLY_STOPPING_METRIC}); hyperparameter policy {HYPERPARAM_POLICY}")
     print(f"  windows   : {WINDOWS}\n  configs   : {CONFIGS}\n  repeats   : {N_ITER_RUN}\n"
           f"  workers   : {WORKERS}\n  strict    : {STRICT} (tol {REPRO_TOL})\n"
           f"  RF ref    : {os.path.relpath(RF_RESULTS_DIR, BASE)}\n  output    : {os.path.relpath(OUT_DIR, BASE)}",
@@ -442,7 +616,8 @@ def main():
         del wd
 
     write_manifest(window_detail, paths)
-    print("\nDone. Next: python scripts/ablation_tests.py", flush=True)
+    print(f"\nDone. Next: python scripts/ablation_tests.py{' --estimator lgbm' if MODEL_TYPE == 'LGBM' else ''}",
+          flush=True)
 
 
 if __name__ == "__main__":

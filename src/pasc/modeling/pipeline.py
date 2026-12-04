@@ -378,6 +378,124 @@ def fit_and_evaluate(X_train, y_train, X_test, y_test, model_type, seed, compute
 
 
 # ============================================================================
+# LightGBM fit + evaluate (robustness check of the paired ablation only)
+#
+# Used by pasc.analysis.ablation when model_type="LGBM". The Random Forest path
+# (fit_and_evaluate above) is untouched. Protocol, mirroring the RF where it can:
+#   - median imputation fitted on the balanced training rows (as the RF)
+#   - 5-fold StratifiedKFold(shuffle, seed) on the balanced training rows only
+#     (as the RF); for every grid cell and fold the booster grows up to
+#     LGBM_MAX_ESTIMATORS trees with early stopping on the inner validation fold
+#   - the grid cell with the best mean inner-fold ACCURACY wins (the RF's
+#     GridSearchCV scoring; ties go to the first cell, as in GridSearchCV);
+#     mean inner-fold AUROC and AUPRC are recorded alongside
+#   - refit on all balanced training rows with n_estimators = the rounded mean of
+#     the winning cell's five early-stopped best iterations (no test data used)
+# ============================================================================
+
+LGBM_PARAM_GRID = {
+    "learning_rate": [0.02, 0.05, 0.1],
+    "num_leaves": [15, 31, 63],
+    "min_child_samples": [10, 20, 50],
+}
+LGBM_FIXED_PARAMS = {
+    "subsample": 0.8,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.8,
+    "deterministic": True,
+    "verbose": -1,
+}
+LGBM_MAX_ESTIMATORS = 2000
+LGBM_EARLY_STOPPING_ROUNDS = 50
+# Accuracy is a step function and plateaus, so it is a poor stopping signal; the
+# booster stops on its own objective (log-loss) and the grid is scored on accuracy.
+LGBM_EARLY_STOPPING_METRIC = "binary_logloss"
+LGBM_TUNING_SCORING = "accuracy"
+LGBM_REFIT_RULE = "n_estimators = round(mean of the winning cell's inner-fold best iterations)"
+
+
+def fit_and_evaluate_lgbm(X_train, y_train, X_test, y_test, seed, param_grid=None,
+                          max_estimators=LGBM_MAX_ESTIMATORS,
+                          early_stopping_rounds=LGBM_EARLY_STOPPING_ROUNDS):
+    """
+    LightGBM counterpart of :func:`fit_and_evaluate` (no SHAP). Every learned step
+    sees ``X_train`` only; the test rows are used once, for AUROC/AUPRC.
+
+    Returns:
+        dict with keys best_params, best_model, y_pred_proba, auroc, auprc,
+        shap_values (None) and extra (tuning record: chosen hyperparameters,
+        best_iteration, mean inner-fold accuracy / AUROC / AUPRC, fold best iterations).
+    """
+    import lightgbm as lgb
+    from lightgbm import LGBMClassifier
+    from sklearn.metrics import accuracy_score
+    from sklearn.model_selection import ParameterGrid
+
+    param_grid = LGBM_PARAM_GRID if param_grid is None else param_grid
+    y_train = np.asarray(y_train)
+
+    imputer = SimpleImputer(strategy="median")
+    X_train_imp = imputer.fit_transform(X_train)
+    X_test_imp = imputer.transform(X_test)
+
+    def _model(params, n_estimators):
+        return LGBMClassifier(n_estimators=n_estimators, random_state=seed, n_jobs=N_JOBS,
+                              **LGBM_FIXED_PARAMS, **params)
+
+    folds = list(StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+                 .split(X_train_imp, y_train))
+    cells = list(ParameterGrid(param_grid))
+    records = []
+    for params in cells:
+        acc, auc, ap, iters = [], [], [], []
+        for tr, va in folds:
+            m = _model(params, max_estimators)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                m.fit(X_train_imp[tr], y_train[tr],
+                      eval_set=[(X_train_imp[va], y_train[va])],
+                      eval_metric=LGBM_EARLY_STOPPING_METRIC,
+                      callbacks=[lgb.early_stopping(early_stopping_rounds, first_metric_only=True,
+                                                    verbose=False)])
+            best_it = int(m.best_iteration_) if m.best_iteration_ else max_estimators
+            p = m.predict_proba(X_train_imp[va], num_iteration=best_it)[:, 1]
+            acc.append(accuracy_score(y_train[va], m.predict(X_train_imp[va], num_iteration=best_it)))
+            auc.append(roc_auc_score(y_train[va], p))
+            ap.append(average_precision_score(y_train[va], p))
+            iters.append(best_it)
+        records.append(dict(params=params, cv_accuracy=float(np.mean(acc)), cv_auroc=float(np.mean(auc)),
+                            cv_auprc=float(np.mean(ap)), fold_iters=iters))
+
+    best = records[int(np.argmax([r["cv_accuracy"] for r in records]))]  # first cell on ties
+    best_iteration = max(1, int(round(float(np.mean(best["fold_iters"])))))
+
+    best_model = _model(best["params"], best_iteration)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        best_model.fit(X_train_imp, y_train)
+
+    y_pred_proba = best_model.predict_proba(X_test_imp)[:, 1]
+    return {
+        "best_params": dict(best["params"]),
+        "best_model": best_model,
+        "y_pred_proba": y_pred_proba,
+        "auroc": roc_auc_score(y_test, y_pred_proba),
+        "auprc": average_precision_score(y_test, y_pred_proba),
+        "shap_values": None,
+        "extra": {
+            **{k: best["params"][k] for k in best["params"]},
+            "best_iteration": best_iteration,
+            "cv_accuracy": best["cv_accuracy"],
+            "cv_auroc": best["cv_auroc"],
+            "cv_auprc": best["cv_auprc"],
+            "cv_fold_best_iterations": str(best["fold_iters"]),
+            "tuning_scoring": LGBM_TUNING_SCORING,
+            "early_stopping_metric": LGBM_EARLY_STOPPING_METRIC,
+        },
+    }
+
+
+# ============================================================================
 # Single iteration
 # ============================================================================
 

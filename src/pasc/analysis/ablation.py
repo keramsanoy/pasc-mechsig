@@ -41,7 +41,9 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
-from pasc.modeling.pipeline import balance_training_set, fit_and_evaluate
+from pasc.modeling.pipeline import (
+    balance_training_set, fit_and_evaluate, fit_and_evaluate_lgbm, prevalence_filter,
+)
 
 ARMS = ("base", "full")
 
@@ -111,6 +113,7 @@ class ArmResult:
     auprc: float
     best_params: dict
     y_pred_proba: Optional[np.ndarray] = None
+    extra: dict = field(default_factory=dict)   # LightGBM tuning record; empty for the RF
 
 
 @dataclass
@@ -139,15 +142,19 @@ class PairResult:
 
 
 def _fit_arm(arm, X, cols, col_pos, train_idx, test_idx, bal_idx, y, ids, model_type, seed,
-             compute_shap, keep_proba):
+             compute_shap, keep_proba, fit_kwargs=None):
     """Fit one arm on the shared split. Patient hashes are computed from the rows actually used."""
     pos = [col_pos[c] for c in cols]
     Xa = np.ascontiguousarray(X[:, pos])
     X_train, X_test = Xa[train_idx], Xa[test_idx]
     y_train, y_test = y[train_idx], y[test_idx]
     X_train_bal, y_train_bal = X_train[bal_idx], y_train[bal_idx]
-    fit = fit_and_evaluate(X_train_bal, y_train_bal, X_test, y_test,
-                           model_type=model_type, seed=seed, compute_shap=compute_shap)
+    if model_type == "LGBM":
+        fit = fit_and_evaluate_lgbm(X_train_bal, y_train_bal, X_test, y_test, seed=seed,
+                                    **(fit_kwargs or {}))
+    else:
+        fit = fit_and_evaluate(X_train_bal, y_train_bal, X_test, y_test,
+                               model_type=model_type, seed=seed, compute_shap=compute_shap)
     ids_train = ids[train_idx]
     return ArmResult(
         arm=arm,
@@ -163,13 +170,14 @@ def _fit_arm(arm, X, cols, col_pos, train_idx, test_idx, bal_idx, y, ids, model_
         auprc=float(fit["auprc"]),
         best_params=dict(fit["best_params"]),
         y_pred_proba=(fit["y_pred_proba"] if keep_proba else None),
+        extra=dict(fit.get("extra") or {}),
     )
 
 
 def run_paired_ablation_iteration(
     X, y, feature_names, selected, baseline_cols, iteration, *,
     person_ids=None, model_type="RF", random_state_base=42, forced_features=None,
-    compute_shap=False, keep_proba=False,
+    compute_shap=False, keep_proba=False, fit_kwargs=None,
 ) -> PairResult:
     """One repeat: split and balance once, fit the "base" and "full" arms on that sample.
 
@@ -184,6 +192,10 @@ def run_paired_ablation_iteration(
             index (recorded in the hashes either way).
         forced_features: forced-in controls (engagement); checked to be present in both arms
             whenever they were part of the selection.
+        model_type: "RF" (pasc.modeling.pipeline.fit_and_evaluate) or "LGBM"
+            (fit_and_evaluate_lgbm, extra keyword arguments in ``fit_kwargs``). For "LGBM" the
+            run also checks that re-applying the prevalence filter to the pinned columns on this
+            balanced sample drops nothing.
     """
     seed = random_state_base + iteration * 1000
     feature_names = list(feature_names)
@@ -216,7 +228,7 @@ def run_paired_ablation_iteration(
 
     common = dict(X=X, col_pos=col_pos, train_idx=train_idx, test_idx=test_idx, bal_idx=bal_idx,
                   y=y, ids=ids, model_type=model_type, seed=seed, compute_shap=compute_shap,
-                  keep_proba=keep_proba)
+                  keep_proba=keep_proba, fit_kwargs=fit_kwargs)
     full = _fit_arm("full", cols=base_part + mech_part, **common)
     if base_part:
         base = _fit_arm("base", cols=base_part, **common) if mech_part else full
@@ -234,6 +246,13 @@ def run_paired_ablation_iteration(
         "forced_in_both_arms": all(c in full.columns and (base is None or c in base.columns)
                                    for c in forced_present),
     }
+    if model_type == "LGBM":
+        # The pinned selection passed the <1% filter on this balanced sample in the main run;
+        # re-applying it must drop nothing (same rows, same columns).
+        pos = [col_pos[c] for c in full.columns]
+        X_bal = X[train_idx][bal_idx][:, pos]          # float32, as in the main run
+        _, _, n_dropped = prevalence_filter(X_bal, full.columns, forced_features=forced_features)
+        checks["prevalence_filter_passes"] = n_dropped == 0
     if not all(checks.values()):
         failed = [k for k, v in checks.items() if not v]
         raise AssertionError(f"iteration {iteration}: paired-ablation invariants violated: {failed}")
@@ -267,6 +286,7 @@ def pair_to_rows(pair: PairResult, *, window, config, reference, mode="strict", 
             arms_coincide=shared,
             flags=";".join(pair.flags),
         )
+        row.update(arm.extra)
         for k, v in pair.checks.items():
             row[k] = bool(v)
         if arm_name == "full" and orig_auroc is not None:
@@ -397,3 +417,287 @@ def summarize_decomposition(decomp: pd.DataFrame, metrics=("auroc", "auprc")) ->
                              n_pairs=int(len(g)), median=float(g[f"{m}_identity_residual"].abs().max()),
                              q1=np.nan, q3=np.nan, share_positive=np.nan))
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------- LightGBM check
+# The same paired design with LightGBM as the estimator: identical splits, balanced samples,
+# imputation and pinned RF selection; only the learner and its tuning grid change.
+#   full == "augmented"  : every column of the RF mechsig_* Boruta selection of that repeat
+#   base == "comparator" : the clinical (matched-baseline) columns of that same selection
+# Hyperparameters are re-tuned independently in each arm, as the RF ablation's base arm is
+# (fit_and_evaluate runs its own grid search per arm).
+
+LGBM_VARIANTS = {"mechsig_all": "plain", "mechsig_all_no_td": "no_td", "mechsig_all_no_eng": "no_eng"}
+ARM_ROLE = {"full": "augmented", "base": "comparator"}
+HYPERPARAM_POLICY = "retune_per_arm"
+
+LGBM_ROW_COLUMNS = ABLATION_ROW_COLUMNS + [
+    "variant", "arm_role", "hyperparameter_policy", "tuning_scoring", "early_stopping_metric",
+    "learning_rate", "num_leaves", "min_child_samples", "best_iteration",
+    "cv_accuracy", "cv_auroc", "cv_auprc", "cv_fold_best_iterations",
+    "prevalence_filter_passes",
+    "rf_test_hash_match", "rf_train_bal_hash_match", "rf_baseline_cols_match", "rf_mech_cols_match",
+]
+
+
+def check_against_rf(pair: PairResult, rf_arm_rows: dict, rf_columns: dict) -> dict:
+    """Compare one LightGBM pair with the RF ablation pair of the same (window, config, repeat).
+
+    ``rf_arm_rows`` maps arm -> row (dict-like) of the RF ablation_<config>.csv; ``rf_columns`` is
+    that repeat's record of ablation_columns_<config>.json. The comparator columns must equal the
+    RF comparator's columns, and every arm must use the RF's test and balanced-training patients.
+    """
+    rf_full = rf_arm_rows["full"]
+    arms = [a for a in (pair.full, pair.base) if a is not None]
+    return {
+        "rf_test_hash_match": all(a.test_hash == rf_full["test_hash"] for a in arms)
+                              and all(r["test_hash"] == rf_full["test_hash"] for r in rf_arm_rows.values()),
+        "rf_train_bal_hash_match": all(a.train_bal_hash == rf_full["train_bal_hash"] for a in arms),
+        "rf_baseline_cols_match": list(pair.baseline_cols) == list(rf_columns["baseline_cols"])
+                                  and (pair.base is None or pair.base.columns == list(rf_columns["baseline_cols"])),
+        "rf_mech_cols_match": list(pair.mech_cols) == list(rf_columns["mech_cols"]),
+    }
+
+
+def verify_against_rf(lgbm: pd.DataFrame, rf: pd.DataFrame, lgbm_columns: dict, rf_columns: dict) -> pd.DataFrame:
+    """Re-check from the saved tables that every LightGBM pair matches its RF ablation pair.
+
+    ``lgbm`` / ``rf`` are concatenated ablation_<config>.csv tables; ``*_columns`` map
+    (feature_window, config, iteration) -> record of ablation_columns_<config>.json.
+    Checks per pair: both LightGBM arms share the test patients, those equal the RF test patients,
+    the comparator columns are a subset of the augmented columns and equal the RF comparator's.
+    Returns one row per pair; raises if any pair fails or has no RF counterpart.
+    """
+    key = ["feature_window", "config", "iteration", "arm"]
+    rf_idx = rf.set_index(key)
+    rows = []
+    for (win, cfg, it), g in lgbm.groupby(["feature_window", "config", "iteration"], sort=False):
+        arms = g.set_index("arm")
+        lc, rc = lgbm_columns.get((win, cfg, int(it))), rf_columns.get((win, cfg, int(it)))
+        reason = []
+        if lc is None or rc is None:
+            reason.append("columns record missing")
+        else:
+            if list(lc["baseline_cols"]) != list(rc["baseline_cols"]):
+                reason.append("comparator columns differ from the RF comparator")
+            if list(lc["mech_cols"]) != list(rc["mech_cols"]):
+                reason.append("mechanism columns differ from the RF")
+            n_base, n_mech = len(lc["baseline_cols"]), len(lc["mech_cols"])
+            n_cols = arms["n_cols"].astype(int)
+            if not (int(n_cols.get("full", -1)) == n_base + n_mech
+                    and ("base" not in n_cols or int(n_cols["base"]) == n_base)
+                    and arms["baseline_cols_identical"].astype(bool).all()):
+                reason.append("comparator not the clinical prefix-subset of the augmented columns")
+        if arms["test_hash"].nunique() != 1:
+            reason.append("arms use different test patients")
+        for arm, r in arms.iterrows():
+            if (win, cfg, it, arm) not in rf_idx.index:
+                reason.append(f"no RF row for arm {arm}")
+                continue
+            rr = rf_idx.loc[(win, cfg, it, arm)]
+            if r["test_hash"] != rr["test_hash"] or r["train_bal_hash"] != rr["train_bal_hash"]:
+                reason.append(f"{arm}: patients differ from the RF")
+            if int(r["n_cols"]) != int(rr["n_cols"]):
+                reason.append(f"{arm}: column count differs from the RF")
+        rows.append(dict(feature_window=win, config=cfg, iteration=int(it), ok=not reason,
+                         reason="; ".join(reason)))
+    out = pd.DataFrame(rows)
+    bad = out[~out.ok]
+    if len(bad):
+        raise AssertionError(f"{len(bad)} LightGBM pairs fail the cross-check against the RF ablation: "
+                             f"{bad.head(5).to_dict('records')}")
+    return out
+
+
+def lgbm_summary(ablation: pd.DataFrame, paired: pd.DataFrame) -> pd.DataFrame:
+    """paired_tests() output plus per-arm medians and n_features, one row per (variant, window, metric)."""
+    med = (ablation.groupby(["config", "feature_window", "arm"])
+           .agg(auroc=("auroc", "median"), auprc=("auprc", "median"), n_cols=("n_cols", "median"))
+           .reset_index())
+    out = paired.copy()
+    out["config"] = out["config_a"].str.split("::").str[0]
+    out["variant"] = out["config"].map(LGBM_VARIANTS)
+    out["reference_config"] = out["config"].map(ABLATION_REFERENCE)
+    for arm, role in ARM_ROLE.items():
+        m = med[med.arm == arm].rename(columns={"feature_window": "window", "auroc": f"{role}_median_AUROC",
+                                                "auprc": f"{role}_median_AUPRC",
+                                                "n_cols": f"{role}_median_n_features"})
+        out = out.merge(m.drop(columns="arm"), on=["config", "window"], how="left")
+    out["hyperparameter_policy"] = HYPERPARAM_POLICY
+    lead = ["variant", "config", "reference_config", "window", "metric"]
+    return out[lead + [c for c in out.columns if c not in lead and c not in ("config_a", "config_b")]]
+
+
+# ---------------------------------------------------------------------------- LightGBM: own-selection baselines
+# The other half of the RF design for LightGBM: the matched baseline fitted on ITS OWN pinned RF
+# Boruta selection (features_baseline_ext*_RF.json), same splits, balanced samples and tuning.
+# With it, per repeat and metric (all LightGBM):
+#   original lift = mechsig full arm (= mechsig on its own selection) - baseline on its own selection
+#   ablation lift = full - base                          (mechanism columns, selection fixed)
+#   reselection   = base - baseline on its own selection (clinical columns lost to the mechanism pool)
+#   original lift = ablation lift + reselection
+
+LGBM_BASELINES = {"baseline_ext": "plain", "baseline_ext_no_td": "no_td", "baseline_ext_no_eng": "no_eng"}
+LGBM_MECH_OF_BASELINE = {ABLATION_REFERENCE[m]: m for m in LGBM_VARIANTS}
+BASELINE_ARM_ROLE = "clinical_own_selection"
+
+
+def check_patients_against(pair: PairResult, ref_row) -> dict:
+    """Both arms of ``pair`` use the test and balanced-training patients of ``ref_row`` (same split)."""
+    arms = [a for a in (pair.full, pair.base) if a is not None]
+    return {
+        "rf_test_hash_match": all(a.test_hash == ref_row["test_hash"] for a in arms),
+        "rf_train_bal_hash_match": all(a.train_bal_hash == ref_row["train_bal_hash"] for a in arms),
+    }
+
+
+def verify_baseline_patients(ablation: pd.DataFrame) -> pd.DataFrame:
+    """Every own-selection baseline row uses the patients of its matched mechanism pair (saved tables)."""
+    base = ablation[ablation.config.isin(LGBM_BASELINES)]
+    mech = ablation[ablation.config.isin(LGBM_VARIANTS) & (ablation.arm == "full")]
+    mech = mech.set_index(["config", "feature_window", "iteration"])
+    rows = []
+    for r in base.to_dict("records"):
+        key = (LGBM_MECH_OF_BASELINE[r["config"]], r["feature_window"], int(r["iteration"]))
+        if key not in mech.index:
+            rows.append(dict(config=r["config"], feature_window=r["feature_window"], iteration=key[2],
+                             ok=False, reason="no matched mechanism pair"))
+            continue
+        m = mech.loc[key]
+        ok = r["test_hash"] == m["test_hash"] and r["train_bal_hash"] == m["train_bal_hash"]
+        rows.append(dict(config=r["config"], feature_window=r["feature_window"], iteration=key[2], ok=ok,
+                         reason="" if ok else "patients differ from the mechanism pair"))
+    out = pd.DataFrame(rows)
+    if len(out) and (~out.ok).any():
+        raise AssertionError(f"{int((~out.ok).sum())} baseline rows fail the patient check: "
+                             f"{out[~out.ok].head(5).to_dict('records')}")
+    return out
+
+
+def lgbm_original_table(ablation: pd.DataFrame) -> pd.DataFrame:
+    """all_iterations-shaped LightGBM table: mechsig on its own selection (= full arm) and the baselines."""
+    mech = ablation[ablation.config.isin(LGBM_VARIANTS) & (ablation.arm == "full")]
+    base = ablation[ablation.config.isin(LGBM_BASELINES)]
+    return pd.concat([mech, base])[["config", "feature_window", "iteration", "model", "auroc", "auprc"]]
+
+
+def lgbm_original_groups(mech_configs) -> dict:
+    """BH groups (one per variant and quantity, six windows each) for paired_tests on arm labels."""
+    groups = {}
+    for m in mech_configs:
+        ref, v = ABLATION_REFERENCE[m], LGBM_VARIANTS[m]
+        groups[f"original_{v}"] = [(arm_label(m, "full"), arm_label(ref, "full"))]
+        groups[f"reselection_{v}"] = [(arm_label(m, "base"), arm_label(ref, "full"))]
+    return groups
+
+
+# ---------------------------------------------------------------------------- three-arm decomposition tables
+# Paper tables for both estimators, built from the existing per-split decomposition files
+# (ablation_decomposition.csv). Arms, all on the same patients per split:
+#   own        clinical model on its own Boruta selection   (RF: main run; LGBM: own-selection baseline)
+#   comparator clinical columns of the mechsig selection     (arm "base")
+#   augmented  every column of the mechsig selection          (arm "full")
+#   total = augmented - own,  mechanism = augmented - comparator,  feature_choice = comparator - own
+
+THREE_ARM_QUANTITIES = ("total", "mechanism", "feature_choice")
+_DECOMP_NAMES = {"total": "original_lift", "mechanism": "ablation_lift", "feature_choice": "reselection"}
+
+
+def three_arm_table(decomp: pd.DataFrame, rows: pd.DataFrame, own: pd.DataFrame, estimator: str,
+                    tol: float = 1e-12) -> pd.DataFrame:
+    """Per split: three arms, feature counts and the three differences per metric.
+
+    ``decomp`` is an existing ablation_decomposition.csv, ``rows`` the matching ablation rows (seeds,
+    test hashes), ``own`` one row per (config, feature_window, iteration) of the own-selection clinical
+    model with auroc, auprc, seed, n_clinical_own and test_hash. Asserts, per split, that the three
+    arm values agree with ``decomp``, that total == mechanism + feature_choice (``tol``), that the
+    seeds agree and that all three arms share one test hash.
+    """
+    decomp = decomp[decomp.config.isin(LGBM_VARIANTS)]
+    full = rows[rows.arm == "full"].set_index(["config", "feature_window", "iteration"])
+    base = rows[rows.arm == "base"].set_index(["config", "feature_window", "iteration"])
+    own = own.set_index(["config", "feature_window", "iteration"])
+    out, problems = [], []
+    for d in decomp.to_dict("records"):
+        k = (d["config"], d["feature_window"], int(d["iteration"]))
+        ko = (d["reference_config"], d["feature_window"], int(d["iteration"]))
+        f, b, o = full.loc[k], base.loc[k], own.loc[ko]
+        r = dict(estimator=estimator, feature_window=d["feature_window"], variant=LGBM_VARIANTS[d["config"]],
+                 config=d["config"], reference_config=d["reference_config"], split=k[2], seed=int(f["seed"]),
+                 n_clinical_own=int(o["n_clinical_own"]), n_clinical_comparator=int(d["n_baseline_cols"]),
+                 n_mechanism=int(d["n_mech_cols"]))
+        for m in ("auroc", "auprc"):
+            arms = dict(own=float(o[m]), comparator=float(b[m]), augmented=float(f[m]))
+            for a, v in arms.items():
+                r[f"{m}_{a}"] = v
+            r[f"{m}_total"] = arms["augmented"] - arms["own"]
+            r[f"{m}_mechanism"] = arms["augmented"] - arms["comparator"]
+            r[f"{m}_feature_choice"] = arms["comparator"] - arms["own"]
+            if abs(r[f"{m}_total"] - (r[f"{m}_mechanism"] + r[f"{m}_feature_choice"])) > tol:
+                problems.append((k, f"{m}: total != mechanism + feature_choice"))
+            for q, name in _DECOMP_NAMES.items():
+                if abs(r[f"{m}_{q}"] - float(d[f"{m}_{name}"])) > tol:
+                    problems.append((k, f"{m}_{q} differs from ablation_decomposition.csv"))
+        if not (int(f["seed"]) == int(b["seed"]) == int(o["seed"])):
+            problems.append((k, "seeds differ"))
+        if not (f["test_hash"] == b["test_hash"] == o["test_hash"]):
+            problems.append((k, "test patients differ between arms"))
+        out.append(r)
+    if problems:
+        raise AssertionError(f"{len(problems)} three-arm checks failed: {problems[:5]}")
+    return pd.DataFrame(out)
+
+
+def summarize_three_arm(per_split: pd.DataFrame, alpha: float = 0.05) -> pd.DataFrame:
+    """Long summary: one row per (estimator, variant, window, metric, quantity).
+
+    Median and IQR of the paired difference, share of splits > 0, Wilcoxon signed-rank p and
+    Benjamini-Hochberg p within each estimator x variant x metric x quantity over the windows;
+    plus the median of each arm for that metric and the median feature counts.
+    """
+    from scipy.stats import wilcoxon
+    from pasc.analysis.paired import benjamini_hochberg
+
+    rows = []
+    for (est, var, cfg, win), g in per_split.groupby(["estimator", "variant", "config", "feature_window"],
+                                                      sort=False):
+        for m in ("auroc", "auprc"):
+            for q in THREE_ARM_QUANTITIES:
+                d = g[f"{m}_{q}"]
+                rows.append(dict(
+                    estimator=est, variant=var, config=cfg, reference_config=g.reference_config.iloc[0],
+                    window=win, metric=m.upper(), quantity=q, n_splits=len(d),
+                    median_own=g[f"{m}_own"].median(), median_comparator=g[f"{m}_comparator"].median(),
+                    median_augmented=g[f"{m}_augmented"].median(),
+                    median=d.median(), q1=d.quantile(.25), q3=d.quantile(.75),
+                    share_positive=float((d > 0).mean()),
+                    p_wilcoxon=float(wilcoxon(d).pvalue) if (d != 0).any() else 1.0,
+                    median_n_clinical_own=g.n_clinical_own.median(),
+                    median_n_clinical_comparator=g.n_clinical_comparator.median(),
+                    median_n_mechanism=g.n_mechanism.median()))
+    out = pd.DataFrame(rows)
+    out["p_bh"] = np.nan
+    for _, idx in out.groupby(["estimator", "variant", "metric", "quantity"]).groups.items():
+        out.loc[idx, "p_bh"] = benjamini_hochberg(out.loc[idx, "p_wilcoxon"].to_numpy())
+        out.loc[idx, "bh_group_size"] = len(idx)
+    out[f"sig_bh_{alpha}"] = out.p_bh < alpha
+    return out
+
+
+def three_arm_wide(summary: pd.DataFrame) -> pd.DataFrame:
+    """One row per (estimator, variant, window): arm medians and every quantity x metric side by side."""
+    keys = ["estimator", "variant", "config", "reference_config", "window"]
+    base = summary.drop_duplicates(keys)[keys + ["n_splits", "median_n_clinical_own",
+                                                 "median_n_clinical_comparator", "median_n_mechanism"]]
+    arms = (summary.drop_duplicates(keys + ["metric"])
+            .pivot_table(index=keys, columns="metric",
+                         values=["median_own", "median_comparator", "median_augmented"], sort=False))
+    arms.columns = [f"{m}_{v}" for v, m in arms.columns]
+    stats = summary.pivot_table(index=keys, columns=["metric", "quantity"],
+                                values=["median", "q1", "q3", "share_positive", "p_wilcoxon", "p_bh"],
+                                sort=False)
+    stats.columns = [f"{m}_{q}_{v}" for v, m, q in stats.columns]
+    out = base.merge(arms.reset_index(), on=keys).merge(stats.reset_index(), on=keys)
+    lead = keys + ["n_splits"]
+    ordered = lead + sorted(c for c in out.columns if c not in lead)
+    return out[ordered]

@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation calibration symptom-groups descriptives figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition calibration symptom-groups descriptives figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -34,6 +34,13 @@ lgbm:             ## LightGBM robustness check (Table B.5)
 ablation:         ## paired ablation with Boruta held fixed, then its paired statistics -> results/ablation/
 	$(PY) scripts/run_mechanism_ablation.py
 	$(PY) scripts/ablation_tests.py
+
+ablation-lgbm:    ## LightGBM robustness check of the ablation (same pinned selection) -> results/ablation_lgbm/
+	$(PY) scripts/run_mechanism_ablation.py --estimator lgbm
+	$(PY) scripts/ablation_tests.py --estimator lgbm
+
+decomposition:    ## RF + LightGBM three-arm decomposition tables (fits nothing) -> results/ablation/perc97/decomposition/
+	$(PY) scripts/decomposition_tables.py
 
 calibration:      ## calibration of both primary configurations at w0-90
 	PASC_CALIB_CONFIG=baseline_ext $(PY) scripts/run_calibration.py
