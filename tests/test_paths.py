@@ -27,8 +27,13 @@ def test_connect_refuses_without_configuration(monkeypatch):
     for k in list(os.environ):
         if k.startswith("OMOP_"):
             monkeypatch.delenv(k)
-    monkeypatch.chdir("/")  # no .env in the working directory
+    import sys
+    import types
     import pytest
-    from pasc.db import connect
+    import pasc.db
+    # Ignore any .env, including a configured one in the repository root, so the test never prompts,
+    # and stand in for the optional HANA driver, which connect() imports before reading the settings.
+    monkeypatch.setattr(pasc.db, "load_dotenv", lambda *a, **k: False)
+    monkeypatch.setitem(sys.modules, "hdbcli", types.SimpleNamespace(dbapi=None))
     with pytest.raises(RuntimeError, match="OMOP_DB_HOST"):
-        connect()
+        pasc.db.connect()
