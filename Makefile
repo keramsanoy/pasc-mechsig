@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables calibration symptom-groups descriptives figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables calibration symptom-groups descriptives paper figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -64,6 +64,12 @@ symptom-groups:   ## (db for the first pass) secondary analysis S1
 descriptives:     ## Table 4.1, Table B.1 (db once, for race/ethnicity) and Figure 4.1
 	$(PY) scripts/make_table1.py
 	$(PY) scripts/make_consort.py
+
+paper:            ## article Fig. 2, Fig. S1, Tables S2 (needs cohort_parquets/) and S16 -> results/paper/
+	$(PY) scripts/make_fig2.py
+	$(PY) scripts/make_fig_s1.py
+	$(PY) scripts/make_table_s2.py
+	$(PY) scripts/make_table_s16.py
 
 figures:          ## Figures 4.2-4.7, B.1 and appendix tables from the result files
 	jupyter nbconvert --execute --to notebook --inplace notebooks/make_thesis_figures.ipynb

@@ -45,6 +45,9 @@ SYMPTOM_GROUP_RESULTS_DIR = RESULTS_DIR / "symptom_groups"
 DESCRIPTIVES_DIR = RESULTS_DIR / "descriptives"
 # Output of notebooks/make_thesis_figures.ipynb
 FIGURES_DIR = RESULTS_DIR / "figures"
+# Output of the article's figure and supplementary-table scripts (scripts/make_fig2.py,
+# scripts/make_fig_s1.py, scripts/make_table_s2.py, scripts/make_table_s16.py)
+PAPER_RESULTS_DIR = RESULTS_DIR / "paper"
 
 DATA_DIR = REPO_ROOT / "data"
 OMOP2OBO_DIR = DATA_DIR / "omop2obo"

@@ -152,13 +152,20 @@ the steps that query the database. Everything else runs from the cached feature 
 | 9 | index-period sensitivity analysis, random forest, then LightGBM | `make period-split`, then `make period-split-lgbm` | `results/ablation/perc97/period_split/` | Supplementary Table S15 |
 | 10 | (db once) exploratory subtype analysis at days 0–90 | `make symptom-groups` | `results/symptom_groups/` | Supplementary Table S17 |
 | 11 | (db once) cohort characteristics and flow diagram | `make descriptives` | `results/descriptives/` | Table 1, Fig. 1a, Supplementary Table S1 |
+| 12 | values of Fig. 2, Supplementary Fig. S1 and Supplementary Tables S2 and S16 (fits nothing) | `make paper` | `results/paper/` | see below |
 
 The feature definitions of Table 2, Supplementary Tables S3–S8 and Supplementary Data 1–3 are in
-`docs/FEATURE_CODINGS_REFERENCE.md` and `src/pasc/features/`. `results/lgbm_robustness_sets/mech_vs_matched_rf_lgbm.csv`
-holds the values plotted in Fig. 2, for both estimators and all four feature sets.
+`docs/FEATURE_CODINGS_REFERENCE.md` and `src/pasc/features/`.
 
-TODO(paper): add or name the code that draws Fig. 2 and Supplementary Fig. S1 and computes the
-laboratory coverage (Supplementary Table S2) and the SHAP mechanism share (Supplementary Table S16).
+The manuscript's sources contain the values of four items as numbers. These scripts compute them
+(`make paper` runs all four):
+
+| Script | Reads | In the article |
+|---|---|---|
+| `scripts/make_fig2.py` | `results/lgbm_robustness_sets/mech_vs_matched_rf_lgbm.csv` (step 8): writes the pgfplots source of the figure (compile with pdflatex) and the LaTeX table of the three named feature sets against the matched clinical model, both estimators | Fig. 2 and the supplementary table of the individual feature sets |
+| `scripts/make_fig_s1.py` | `results/main/perc97/all_iterations.csv` (step 3): median and quartiles of AUROC and AUPRC of the reproduced and extended baseline per window | Supplementary Fig. S1 |
+| `scripts/make_table_s2.py` | the measured flags of the feature matrices in `cohort_parquets/` (step 2): % of patients without a recorded result per analyte and window. **Needs the patient-level data.** | Supplementary Table S2 |
+| `scripts/make_table_s16.py` | `results/main/perc97/<window>/strict/shap_mechsig_all_RF.csv` (step 3): top 10 features of the combined mechanism model at days 0–90 by mean \|SHAP\| over the 100 splits, with the number of splits that selected each; and per window the mechanism share, the share of total mean \|SHAP\| on mechanism features, with mechanism and clinical columns taken per split from `results/ablation/perc97/<window>/strict/ablation_columns_mechsig_all.json` (step 5) | Supplementary Table S16 and the mechanism shares in the Results |
 
 The article reports medians, interquartile ranges and the share of positive splits, without
 hypothesis tests, because the test sets of the 100 splits overlap. The Wilcoxon and
@@ -354,6 +361,7 @@ results/
   symptom_groups/                                         run_symptom_groups.py
   descriptives/                                           cohort characteristics
   figures/                                                make_thesis_figures.ipynb
+  paper/                                                  make paper: values of Fig. 2, Fig. S1, Tables S2 and S16
 ```
 
 `results/` and `cohort_parquets/` must stay out of version control. The prediction files and the
@@ -437,7 +445,11 @@ pasc-mechsig/
 │   ├── run_calibration.py              calibration and predictions at w0-90
 │   ├── run_symptom_groups.py     (db)  symptom-group models
 │   ├── make_table1.py            (db)  cohort characteristics
-│   └── make_consort.py                 flow diagram
+│   ├── make_consort.py                 flow diagram
+│   ├── make_fig2.py                    article Fig. 2
+│   ├── make_fig_s1.py                  article Supplementary Fig. S1
+│   ├── make_table_s2.py          (data) article Supplementary Table S2, from the patient-level matrices
+│   └── make_table_s16.py               article Supplementary Table S16
 ├── notebooks/make_thesis_figures.ipynb   thesis figures and appendix tables, from result files only
 ├── hpc/                          LSF submit scripts for the per-window jobs
 ├── tests/                        unit tests on synthetic data, no database
