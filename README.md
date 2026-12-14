@@ -43,7 +43,8 @@ pasc-mechsig/
 │   │   └── calibration.py        calibration measures, recalibration, decision curves (Appendix A.3)
 │   └── analysis/
 │       ├── paired.py             paired Wilcoxon + Benjamini–Hochberg for every comparison (§3.8)
-│       └── ablation.py           paired ablation with the Boruta selection held fixed (see below)
+│       ├── ablation.py           paired ablation with the Boruta selection held fixed (see below)
+│       └── period.py             index-period sensitivity analysis (see below)
 ├── scripts/                      entry points, in the order they are run
 │   ├── build_cohort.py           (db)  cohort table
 │   ├── run_main_analysis.py      (db)  7 configurations × 6 windows × 100 repeats  ← Appendix A.5
@@ -52,6 +53,8 @@ pasc-mechsig/
 │   ├── make_lgbm_table.py              Table B.5 from the repeats
 │   ├── run_mechanism_ablation.py       paired ablation: baseline-selected columns ± mechanism columns
 │   ├── ablation_tests.py               paired statistics and decomposition for the ablation
+│   ├── run_period_split.py             paired ablation refitted inside each index period (< / ≥ 2021-10-01)
+│   ├── period_split_tables.py          its paired statistics, cohort per period, first PASC codes per quarter
 │   ├── run_calibration.py              Table B.11, predictions for Figure B.1
 │   ├── run_symptom_groups.py     (db)  secondary analysis S1, Table B.12
 │   ├── make_table1.py            (db)  Table 4.1, Table B.1
@@ -76,7 +79,7 @@ git clone <this repository> pasc-mechsig && cd pasc-mechsig
 conda create -n pasc python=3.12 && conda activate pasc      # or any Python ≥ 3.11 environment
 pip install -e ".[hana,figures,dev]"                            # package + HANA driver + notebook + tests
 cp .env.example .env                                            # database host, port, user, schema
-python -m pytest                                                # 21 tests, no database needed
+python -m pytest                                                # unit tests, no database needed
 ```
 
 The `scripts/` also run from a plain clone without `pip install` (they add `src/` to the path
@@ -110,6 +113,7 @@ make model             # 3. every configuration, 100 repeats each -> results/mai
 make tests-paired      # 4. paired Wilcoxon + BH -> results/main/perc97/paired_wilcoxon_bh.csv
 make lgbm              # 5. LightGBM check on the same divisions -> results/lgbm_robustness/
 make ablation          # 6. paired ablation with Boruta held fixed, same divisions -> results/ablation/
+make period-split      #    (sensitivity) the same comparison refitted per index period -> results/ablation/perc97/period_split/
 make calibration       # 7. calibration of baseline_ext and mechsig_all at w0-90 -> results/calibration/
 make symptom-groups    # 8. (db once) symptom-group models at w0-90 -> results/symptom_groups/
 make descriptives      # 9. (db once) Table 4.1, Table B.1, Figure 4.1 -> results/descriptives/
@@ -118,7 +122,8 @@ make figures           # 10. Figures 4.2–4.7, B.1 -> results/figures/
 
 `make help` lists the targets; each one is a single `python scripts/<name>.py` call that can
 be run directly. On an LSF cluster, step 3 is launched as one job per window with
-`hpc/submit_window.sh` (and step 6 with `hpc/submit_ablation.sh`) after copying `hpc/env.sh` to
+`hpc/submit_window.sh` (step 6 with `hpc/submit_ablation.sh`, the period split with
+`hpc/submit_period_split.sh`) after copying `hpc/env.sh` to
 `hpc/env.local.sh` and filling in the allocation, queue and conda environment.
 
 ### Paired ablation: mechanism columns with the Boruta selection held fixed
@@ -186,6 +191,42 @@ set. The main run stores no patient IDs, so the RF own-selection test sets are r
 and seed and compared with the ablation's hashes (`baseline_patient_check.csv`). Outputs go to
 `results/ablation/perc97/decomposition/`. Nothing in `results/main/` or `results/ablation/` is touched.
 
+### Sensitivity analysis: index period before and after 1 October 2021
+
+`scripts/run_period_split.py` asks whether the mechanism-feature gain of the primary comparison holds in
+both halves of the pandemic. Patients are split by COVID-19 index date into *early* (before
+2021-10-01) and *late* (on or after it), and inside each stratum the comparison of
+`results/ablation/perc97` (`mechsig_all`: augmented model against its matched clinical model) is rerun
+from scratch for all six windows and 100 splits. Repeat *i* uses seed 42 + 1000·*i* on the stratum's
+rows for the stratified 80/20 split and the 1:1 undersampling; the < 1 % prevalence filter and Boruta
+(perc 97, 50 rounds, 500 trees, engagement controls forced) are re-run on that balanced training
+sample, i.e. the selection is *not* pinned to the main run. On that selection the `full` arm (every
+selected column; checked to be the fit `run_single_iteration` would make) and the `base` arm (its
+`baseline_ext` columns) are each fitted with their own median imputation and grid search and scored on
+the stratum's test part. With `--estimator lgbm` the same splits and balanced samples are refitted with
+LightGBM on the stratum's RF selection, exactly as the full-cohort LightGBM check uses the main RF
+selection, and every pair is checked against the stratum's RF pair. Before fitting, the script counts
+the cases in every training part (`training_cases.csv`) and warns when a stratum has fewer than 300.
+
+`scripts/period_split_tables.py` (fits nothing) writes to `results/ablation/perc97/period_split/`:
+`paired_wilcoxon_bh.csv` (one row per estimator × stratum × window: median AUROC/AUPRC of both models,
+median paired difference with IQR, % of splits > 0, Wilcoxon and BH within estimator × stratum × metric
+over the windows, as in `paired_ablation_wilcoxon_bh.csv`), `cohort_by_stratum.csv` (patients, cases,
+prevalence, days from index to first PASC code among cases, control follow-up median/IQR/10th
+percentile), `pasc_codes_before_cutoff.csv` and `pasc_codes_by_quarter.csv` (first PASC codes before the
+cutoff and per calendar quarter, whole cohort), `training_cases_per_split.csv`, and
+`period_split_summary.csv`, which puts all of these except the quarterly counts in one table. The per-split rows
+live in `period_split/<stratum>/<window>/strict/` under `results/ablation/perc97/` (RF) and
+`results/ablation_lgbm/perc97/` (LightGBM); nothing outside `period_split/` is written.
+
+```bash
+for W in w0_21 w0_30 w0_60 w0_90 w30_60 w60_90; do for S in early late; do
+  hpc/submit_period_split.sh $W $S                                          # RF
+  PASC_PERIOD_ESTIMATOR=lgbm PASC_PERIOD_WAIT_RF=1 hpc/submit_period_split.sh $W $S   # LightGBM, after the RF job
+done; done
+python scripts/period_split_tables.py
+```
+
 ### What one run of `run_main_analysis.py` does
 
 For every window in `FEATURE_WINDOWS` (w0-21, w0-30, w0-60, w0-90, w30-60, w60-90) the script
@@ -245,6 +286,9 @@ results/
                                                           scripts/ablation_tests.py
   ablation_lgbm/perc97/                                   LightGBM check of the ablation (same layout,
                                                           plus rf_crosscheck.csv)
+  ablation/perc97/period_split/                           index-period sensitivity: summary tables (both
+                                                          estimators), <stratum>/<window>/strict/ rows (RF);
+                                                          LightGBM rows under ablation_lgbm/perc97/period_split/
   calibration/<config>/                                   predictions (patient-level), metrics, summary
   symptom_groups/                                         run_symptom_groups.py
   descriptives/                                           Table 4.1, Table B.1

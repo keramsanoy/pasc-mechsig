@@ -541,6 +541,22 @@ LGBM_BASELINES = {"baseline_ext": "plain", "baseline_ext_no_td": "no_td", "basel
 LGBM_MECH_OF_BASELINE = {ABLATION_REFERENCE[m]: m for m in LGBM_VARIANTS}
 BASELINE_ARM_ROLE = "clinical_own_selection"
 
+# The individual mechanism sets with LightGBM: fitted only when named explicitly (--configs), through
+# the same paired path as mechsig_all. Kept out of LGBM_VARIANTS so the default LightGBM run, the
+# baseline -> mechanism mapping above and the tables built from them stay unchanged.
+LGBM_SET_VARIANTS = {"mechsig_viral": "viral", "mechsig_immuno": "immuno", "mechsig_endo": "endo"}
+
+
+def default_ablation_configs(estimator: str) -> list:
+    """Configurations scripts/run_mechanism_ablation.py fits when none are named.
+
+    RF: every key of ABLATION_REFERENCE. LightGBM: the combined set's variants and their
+    own-selection baselines.
+    """
+    if estimator == "lgbm":
+        return list(LGBM_VARIANTS) + list(LGBM_BASELINES)
+    return list(ABLATION_REFERENCE)
+
 
 def check_patients_against(pair: PairResult, ref_row) -> dict:
     """Both arms of ``pair`` use the test and balanced-training patients of ``ref_row`` (same split)."""

@@ -4,7 +4,8 @@ import pandas as pd
 import pytest
 
 from pasc.analysis.ablation import (
-    ABLATION_REFERENCE, ablation_decomposition, ablation_groups, ablation_long_to_paired_input,
+    ABLATION_REFERENCE, LGBM_SET_VARIANTS, ablation_decomposition, ablation_groups, ablation_long_to_paired_input,
+    default_ablation_configs,
     check_against_rf, check_reference_nesting, lgbm_original_groups, lgbm_original_table, lgbm_summary,
     pair_to_rows, run_paired_ablation_iteration, split_selection, summarize_decomposition, verify_against_rf,
     summarize_three_arm, three_arm_table, three_arm_wide, verify_baseline_patients, verify_pairs,
@@ -277,3 +278,17 @@ def test_three_arm_table_identity_checks_and_summary():
     off.loc[off.index[0], "auroc"] += 0.01
     with pytest.raises(AssertionError):
         three_arm_table(dec, abl, off, "RF")
+
+
+def test_default_ablation_configs_unchanged():
+    """The individual sets run with LightGBM only when named; the default lists stay as published."""
+    assert default_ablation_configs("rf") == [
+        "mechsig_viral", "mechsig_immuno", "mechsig_endo", "mechsig_all", "mechsig_all_no_td",
+        "mechsig_viral_no_eng", "mechsig_immuno_no_eng", "mechsig_endo_no_eng", "mechsig_all_no_eng",
+    ]
+    assert default_ablation_configs("lgbm") == [
+        "mechsig_all", "mechsig_all_no_td", "mechsig_all_no_eng",
+        "baseline_ext", "baseline_ext_no_td", "baseline_ext_no_eng",
+    ]
+    assert not set(LGBM_SET_VARIANTS) & set(default_ablation_configs("lgbm"))
+    assert all(ABLATION_REFERENCE[c] == "baseline_ext" for c in LGBM_SET_VARIANTS)

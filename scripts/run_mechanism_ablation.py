@@ -99,6 +99,12 @@ ENVIRONMENT
   PASC_ABLATION_REPRO_TOL default 1e-6
   PASC_SKIP_EXISTING      default 1: resume, skipping repeats already on disk
   PASC_ABLATION_EXPECT="rows,positives"  refuse a cache with a different cohort size
+
+  --configs / --windows override PASC_ABLATION_CONFIGS / PASC_ABLATION_WINDOWS; --out-dir replaces the
+  output root. With --estimator lgbm, --configs also accepts mechsig_viral, mechsig_immuno and mechsig_endo
+  (never part of the default list), e.g. the individual-set check of hpc/submit_lgbm_sets.sh:
+    python scripts/run_mechanism_ablation.py --estimator lgbm \\
+        --configs mechsig_viral,mechsig_immuno,mechsig_endo --windows w0_90 --out-dir results/lgbm_robustness_sets
 """
 
 import os
@@ -133,8 +139,9 @@ from pasc.modeling import pipeline as _pipeline  # noqa: E402
 from pasc.modeling.pipeline import RF_PARAM_GRID  # noqa: E402
 from pasc.analysis.ablation import (  # noqa: E402
     ABLATION_REFERENCE, ABLATION_ROW_COLUMNS, ARM_ROLE, BASELINE_ARM_ROLE, HYPERPARAM_POLICY, LGBM_BASELINES,
-    LGBM_MECH_OF_BASELINE, LGBM_ROW_COLUMNS, LGBM_VARIANTS, check_against_rf, check_patients_against,
-    check_reference_nesting, pair_to_rows, run_paired_ablation_iteration,
+    LGBM_MECH_OF_BASELINE, LGBM_ROW_COLUMNS, LGBM_SET_VARIANTS, LGBM_VARIANTS, check_against_rf,
+    check_patients_against, check_reference_nesting, default_ablation_configs, pair_to_rows,
+    run_paired_ablation_iteration,
 )
 
 BASE = str(REPO_ROOT)
@@ -143,7 +150,16 @@ BASE = str(REPO_ROOT)
 _ap = argparse.ArgumentParser(description="Paired ablation with the Boruta selection pinned to the main run")
 _ap.add_argument("--estimator", choices=("rf", "lgbm"),
                  default=os.environ.get("PASC_ABLATION_ESTIMATOR", "rf").strip().lower())
-ESTIMATOR = _ap.parse_args().estimator
+_ap.add_argument("--configs", default=None,
+                 help="comma-separated configurations (default: PASC_ABLATION_CONFIGS, else the estimator's "
+                      "default list; LightGBM also accepts mechsig_viral, mechsig_immuno, mechsig_endo)")
+_ap.add_argument("--windows", default=None,
+                 help="comma-separated windows (default: PASC_ABLATION_WINDOWS, else all six)")
+_ap.add_argument("--out-dir", default=None,
+                 help="write here instead of results/ablation[_lgbm]/perc97 (the RF references are still read "
+                      "from their usual places)")
+_ARGS = _ap.parse_args()
+ESTIMATOR = _ARGS.estimator
 
 COHORT_MODE = "strict"
 SELECTION_MODEL = "RF"                                 # the pinned selection is always the RF's
@@ -157,14 +173,17 @@ ALL_WINDOWS = ["w0_21", "w0_30", "w0_60", "w0_90", "w30_60", "w60_90"]
 COHORT_DIR = str(_COHORT_DIR)
 RF_RESULTS_DIR = os.path.join(str(MAIN_RESULTS_DIR), f"perc{BORUTA_PERC}")
 RF_ABLATION_DIR = os.path.join(str(ABLATION_RESULTS_DIR), f"perc{BORUTA_PERC}")   # RF pairs (lgbm cross-check)
-OUT_DIR = os.path.join(str(ABLATION_LGBM_RESULTS_DIR if MODEL_TYPE == "LGBM" else ABLATION_RESULTS_DIR),
-                       f"perc{BORUTA_PERC}")
+OUT_DIR = _ARGS.out_dir or os.path.join(
+    str(ABLATION_LGBM_RESULTS_DIR if MODEL_TYPE == "LGBM" else ABLATION_RESULTS_DIR), f"perc{BORUTA_PERC}")
 ROW_COLUMNS = LGBM_ROW_COLUMNS if MODEL_TYPE == "LGBM" else ABLATION_ROW_COLUMNS
-_known = {**LGBM_VARIANTS, **LGBM_BASELINES} if MODEL_TYPE == "LGBM" else ABLATION_REFERENCE
+_LGBM_VARIANT = {**LGBM_VARIANTS, **LGBM_SET_VARIANTS}   # config -> variant label written with each row
+_known = {**_LGBM_VARIANT, **LGBM_BASELINES} if MODEL_TYPE == "LGBM" else ABLATION_REFERENCE
 
-WINDOWS = [w.strip() for w in os.environ.get("PASC_ABLATION_WINDOWS", ",".join(ALL_WINDOWS)).split(",") if w.strip()]
+WINDOWS = [w.strip() for w in (_ARGS.windows or os.environ.get("PASC_ABLATION_WINDOWS", ",".join(ALL_WINDOWS)))
+           .split(",") if w.strip()]
 CONFIGS = [c.strip() for c in
-           os.environ.get("PASC_ABLATION_CONFIGS", ",".join(_known)).split(",") if c.strip()]
+           (_ARGS.configs or os.environ.get("PASC_ABLATION_CONFIGS", ",".join(default_ablation_configs(ESTIMATOR))))
+           .split(",") if c.strip()]
 _unknown = [c for c in CONFIGS if c not in _known]
 if _unknown:
     raise SystemExit(f"PASC_ABLATION_CONFIGS not available for estimator {ESTIMATOR}: {_unknown}. "
@@ -441,7 +460,7 @@ def run_config(wd, config):
                     die(f"{window}/{config} repeat {i}: LightGBM pair does not match the RF ablation pair: "
                         f"{[k for k, v in rf_checks.items() if not v]}")
                 for r in rows:
-                    r.update(rf_checks, variant=LGBM_VARIANTS[config], arm_role=ARM_ROLE[r["arm"]],
+                    r.update(rf_checks, variant=_LGBM_VARIANT[config], arm_role=ARM_ROLE[r["arm"]],
                              hyperparameter_policy=HYPERPARAM_POLICY)
             elif not full_row["reproduces_original"]:
                 mismatches.append((i, full_row["abs_diff_orig_auroc"], full_row["abs_diff_orig_auprc"]))

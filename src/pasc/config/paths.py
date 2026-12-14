@@ -29,6 +29,14 @@ ABLATION_RESULTS_DIR = RESULTS_DIR / "ablation"
 # Output of scripts/run_mechanism_ablation.py --estimator lgbm (LightGBM robustness check of the
 # paired ablation: same pinned selection, splits and balanced samples as the RF ablation)
 ABLATION_LGBM_RESULTS_DIR = RESULTS_DIR / "ablation_lgbm"
+# The same LightGBM paired ablation for the individual mechanism sets (viral, immuno, endo), and its
+# summary tables (hpc/submit_lgbm_sets.sh, scripts/lgbm_sets_tables.py)
+LGBM_SETS_RESULTS_DIR = RESULTS_DIR / "lgbm_robustness_sets"
+# Output of scripts/run_period_split.py and scripts/period_split_tables.py (index-period sensitivity
+# analysis: the paired ablation refitted from the prevalence filter on, inside each period stratum).
+# The summary tables of both estimators go to the RF directory.
+PERIOD_SPLIT_RESULTS_DIR = ABLATION_RESULTS_DIR / "perc97" / "period_split"
+PERIOD_SPLIT_LGBM_RESULTS_DIR = ABLATION_LGBM_RESULTS_DIR / "perc97" / "period_split"
 # Output of scripts/run_calibration.py (thesis 4.6, Table B.11, Figure B.1)
 CALIBRATION_RESULTS_DIR = RESULTS_DIR / "calibration"
 # Output of scripts/run_symptom_groups.py (thesis 4.7, Table B.12)

@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition calibration symptom-groups descriptives figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables calibration symptom-groups descriptives figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -41,6 +41,17 @@ ablation-lgbm:    ## LightGBM robustness check of the ablation (same pinned sele
 
 decomposition:    ## RF + LightGBM three-arm decomposition tables (fits nothing) -> results/ablation/perc97/decomposition/
 	$(PY) scripts/decomposition_tables.py
+
+period-split:     ## index-period sensitivity (< / >= 2021-10-01): RF ablation refitted per stratum, then the tables
+	$(PY) scripts/run_period_split.py
+	$(PY) scripts/period_split_tables.py
+
+period-split-lgbm: ## LightGBM on the period strata (needs period-split), then the tables of both estimators
+	$(PY) scripts/run_period_split.py --estimator lgbm
+	$(PY) scripts/period_split_tables.py
+
+period-split-tables: ## period tables only: paired statistics, cohort per stratum, first PASC codes per quarter
+	$(PY) scripts/period_split_tables.py
 
 calibration:      ## calibration of both primary configurations at w0-90
 	PASC_CALIB_CONFIG=baseline_ext $(PY) scripts/run_calibration.py
