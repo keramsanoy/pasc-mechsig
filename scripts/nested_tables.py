@@ -38,6 +38,17 @@ Usage:
   python scripts/nested_tables.py
   python scripts/nested_tables.py --require-complete      # fail unless every planned split is on disk
   python scripts/nested_tables.py --smoke                 # the PASC_NESTED_MAX_ITERS trees (<root>/_smoke)
+  python scripts/nested_tables.py --subtypes [--smoke] [--require-complete]
+
+--subtypes: the symptom-group runs (run_nested.py --cohort subtypes; Supplementary Table S17) under
+results/nested_subtypes/perc97/<group>/, written to results/nested_subtypes/ (no p-values):
+  nested_subtypes_per_split.csv       group, config, split, auroc_A/B, auprc_A/B, d_auroc, d_auprc (B - A),
+                                      n_mech_selected, n_clin_rejected_in_run2
+  nested_subtypes_summary.csv         per group and configuration: arm A and B medians, B - A median, q25, q75,
+                                      % of splits with B > A, splits without an accepted mechanism column
+  armA_subtype_reproduction.csv       arm A refit against the subtype run's extended baseline, per group
+  nested_subtypes_checks.csv          per group and configuration: leakage and nesting checks re-verified from
+                                      the saved rows and selections, window and case checks from the manifests
 """
 import argparse
 import glob
@@ -50,11 +61,12 @@ import pandas as pd
 import _bootstrap  # noqa: E402,F401
 from pasc.config.paths import (  # noqa: E402
     MAIN_RESULTS_DIR, ABLATION_LGBM_RESULTS_DIR, NESTED_RESULTS_DIR, NESTED_LGBM_RESULTS_DIR, REPO_ROOT,
+    NESTED_SUBTYPE_RESULTS_DIR, SYMPTOM_GROUP_RESULTS_DIR,
 )
 from pasc.analysis.nested import (  # noqa: E402
     ABSOLUTE_COLUMNS, ARM_FILE, CHECK_COLUMNS, LONG_COLUMNS, absolute_medians, long_table,
     mechanism_counts_per_split, paired_vs_reference, selection_frequency, shap_mechanism_share, shap_top_features,
-    verify_nested_pairs,
+    verify_nested_pairs, SUBTYPE_CONFIGS, SUBTYPE_GROUPS, subtype_per_split, subtype_summary,
 )
 from pasc.analysis.period import window_sort_key  # noqa: E402
 
@@ -171,11 +183,122 @@ def leakage_checks(rows):
     return out
 
 
+def _read_json(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def subtype_tables(smoke=False, require_complete=False):
+    """The four symptom-group tables (see the module docstring). Fits nothing; raises on any failed check."""
+    base = NESTED_SUBTYPE_RESULTS_DIR / f"perc{PERC}" / ("_smoke" if smoke else "")
+    out_dir = NESTED_SUBTYPE_RESULTS_DIR / ("_smoke" if smoke else "")
+    window = "w0_90"
+    rows, check_rows, repro_rows = [], [], []
+    for g in SUBTYPE_GROUPS:
+        d = base / g / window / "strict"
+        pa = d / f"{ARM_FILE['A']}_baseline_ext.csv"
+        if not pa.exists():
+            print(f"  {g}: no arm A rows yet ({rel(pa)})")
+            continue
+        a = pd.read_csv(pa).assign(group=g)
+        sel_a = {int(r["iteration"]): list(r["selected"])
+                 for r in _read_json(d / f"{ARM_FILE['A']}_columns_baseline_ext.json")}
+        rows.append(a)
+        a_by_it = a.set_index("iteration")
+
+        # arm A against the subtype run's extended baseline (medians over the same splits)
+        saved = pd.read_csv(SYMPTOM_GROUP_RESULTS_DIR / f"perc{PERC}" / window / "baseline_ext" / f"iterations_{g}.csv")
+        saved = saved[saved["model"] == "RF"] if "model" in saved else saved
+        same = saved[saved.iteration.isin(a.iteration)]
+        rep = as_flag(a.reproduces_saved) == True  # noqa: E712
+        repro_rows.append(dict(group=g, n_cases=int(saved.n_positive.iloc[0]), n_splits=len(a),
+                               n_reproduced=int(rep.sum()), max_abs_diff_auroc=a.abs_diff_saved_auroc.max(),
+                               max_abs_diff_auprc=a.abs_diff_saved_auprc.max(),
+                               median_auroc_refit=a.auroc.median(), median_auroc_saved=same.auroc.median(),
+                               median_auprc_refit=a.auprc.median(), median_auprc_saved=same.auprc.median()))
+
+        # window and case checks recorded by the runs (the same in every manifest of the group)
+        wc = {}
+        for mp in sorted(glob.glob(str(base / g / "manifests" / "*.json"))):
+            wc = (_read_json(mp).get("window_checks") or {}).get(window, wc)
+
+        for cfg in ("baseline_ext",) + SUBTYPE_CONFIGS:
+            arm = "A" if cfg == "baseline_ext" else "B"
+            pr = pa if arm == "A" else d / f"{ARM_FILE['B']}_{cfg}.csv"
+            if not pr.exists():
+                print(f"  {g}/{cfg}: no rows yet")
+                continue
+            r = a if arm == "A" else pd.read_csv(pr).assign(group=g)
+            if arm == "B":
+                rows.append(r)
+            ok = np.ones(len(r), dtype=bool)
+            for c in CHECK_COLUMNS:
+                if c in r:
+                    f = as_flag(r[c])
+                    ok &= (f.isna() | (f == True)).to_numpy()  # noqa: E712  (NaN = not applicable to the arm)
+            chk = dict(group=g, config=cfg, arm=arm, n_splits=int(r.iteration.nunique()),
+                       n_splits_all_leakage_checks_true=int(ok.sum()))
+            if arm == "B":
+                recs = {int(x["iteration"]): x for x in _read_json(d / f"{ARM_FILE['B']}_columns_{cfg}.json")}
+                same_patients = keeps_clinical = counts_match = 0
+                for x in r.to_dict("records"):
+                    i = int(x["iteration"])
+                    ra, rec = a_by_it.loc[i], recs[i]
+                    same_patients += bool(ra["test_hash"] == x["test_hash"]
+                                          and ra["train_bal_hash"] == x["train_bal_hash"])
+                    keeps_clinical += list(rec["clinical_cols"]) == sel_a[i]
+                    counts_match += bool(int(x["n_clinical_cols"]) == len(sel_a[i])
+                                         and int(x["n_mech_cols"]) == len(rec["mech_selected"]))
+                chk.update(n_splits_same_patients_as_armA=same_patients,
+                           n_splits_armB_contains_every_armA_feature=keeps_clinical,
+                           n_splits_column_counts_match_selections=counts_match,
+                           n_splits_zero_mech=int((r.n_mech_cols == 0).sum()))
+                if not (same_patients == keeps_clinical == counts_match == len(r)):
+                    raise AssertionError(f"{g}/{cfg}: nesting or patient check failed: {chk}")
+            else:
+                chk.update(n_splits_reproducing_subtype_run=int(rep.sum()))
+            chk.update({k: wc.get(k) for k in ("end_day", "ends_by_day_90", "td_composites_nonzero",
+                                               "min_days_to_first_pasc_code", "n_cases_group",
+                                               "candidates_match_saved_run")})
+            if not ok.all():
+                raise AssertionError(f"{g}/{cfg}: {int((~ok).sum())} splits fail a leakage check")
+            check_rows.append(chk)
+    if not rows:
+        raise SystemExit(f"no symptom-group rows under {rel(base)}: run run_nested.py --cohort subtypes first")
+    rows = pd.concat(rows, ignore_index=True)
+    checks = pd.DataFrame(check_rows)
+    n_expected = int(rows.iteration.max()) if smoke else N_SPLITS
+    print("Splits on disk per group and configuration:")
+    print(checks.pivot(index="group", columns="config", values="n_splits").to_string())
+    if require_complete and (len(checks) != len(SUBTYPE_GROUPS) * (1 + len(SUBTYPE_CONFIGS))
+                             or (checks.n_splits != n_expected).any()):
+        raise SystemExit("incomplete: not every group and configuration has every split")
+
+    per_split = subtype_per_split(rows)
+    summary = subtype_summary(per_split)
+    repro = pd.DataFrame(repro_rows)
+    os.makedirs(out_dir, exist_ok=True)
+    for name, df in (("nested_subtypes_per_split.csv", per_split), ("nested_subtypes_summary.csv", summary),
+                     ("armA_subtype_reproduction.csv", repro), ("nested_subtypes_checks.csv", checks)):
+        df.to_csv(out_dir / name, index=False)
+    with pd.option_context("display.width", 250, "display.max_columns", 30):
+        print("\nArm A against the subtype run's extended baseline")
+        print(repro.round(4).to_string(index=False))
+        print("\nB - A per group and configuration (no p-values)")
+        print(summary.round(4).to_string(index=False))
+        print("\nChecks")
+        print(checks.to_string(index=False))
+    print(f"\nSaved to: {rel(out_dir)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tables of the nested incremental analysis (fits nothing)")
     ap.add_argument("--require-complete", action="store_true")
     ap.add_argument("--smoke", action="store_true", help="read and write the _smoke/ trees of run_nested.py")
+    ap.add_argument("--subtypes", action="store_true", help="the symptom-group runs (Supplementary Table S17)")
     args = ap.parse_args()
+    if args.subtypes:
+        return subtype_tables(smoke=args.smoke, require_complete=args.require_complete)
     if args.smoke:
         for est in ROOTS:
             ROOTS[est] = ROOTS[est] / "_smoke"

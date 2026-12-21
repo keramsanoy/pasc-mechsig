@@ -7,7 +7,10 @@ from pasc.analysis.nested import (
     LONG_COLUMNS, NESTED_REFERENCE, SET_LABEL, absolute_medians, columns_record, long_table, mechanism_candidates,
     mechanism_counts_per_split, nested_row_columns, nested_rows, paired_vs_reference, run_nested_split,
     selection_frequency, shap_mechanism_share, shap_top_features, split_rows, verify_nested_pairs,
+    SUBTYPE_GROUPS, SUBTYPE_PER_SPLIT_COLUMNS, SUBTYPE_SUMMARY_COLUMNS, subtype_blocklist_from_source,
+    subtype_per_split, subtype_summary,
 )
+from pasc.config.paths import REPO_ROOT
 from pasc.features.enhanced import build_enhanced_model_configs
 from pasc.modeling import pipeline
 from pasc.modeling.pipeline import run_single_iteration
@@ -177,3 +180,38 @@ def test_selection_counts_frequency_and_shap_share():
     top = shap_top_features(shap, {"m_0"}, n_splits=4, top=10)
     assert list(top.feature) == ["c_0", "m_0"] and top.mean_abs_shap_over_splits.iloc[0] == pytest.approx(1.5)
     assert list(top.is_mechanism) == [False, True]
+
+
+def test_subtype_blocklist_is_read_from_the_subtype_script():
+    source = (REPO_ROOT / "scripts" / "run_symptom_groups.py").read_text()
+    blocklist, resolve = subtype_blocklist_from_source(source)
+    assert set(blocklist) == set(SUBTYPE_GROUPS)
+    cols = ["f_age", "f_sym_hpo_dyspnea", "f_sym_hpo_cough", "f_sym_hpo_chest_pain", "f_ext_sym_palpitations",
+            "f_ext_sym_tachycardia", "f_comor_chronic_pulm", "f_ind_enh_w0_90_viral_resp_dx_any",
+            "f_comp_td_post_acute_respiratory", "f_comp_td_post_acute_respiratory_n_windows"]
+    assert resolve("cardiorespiratory", cols) == sorted(cols[1:])         # regex entries match window labels
+    with pytest.raises(RuntimeError):                                        # a silent miss is refused
+        resolve("cognitive", cols)
+
+
+def test_subtype_tables_pair_arms_and_count_splits_without_mechanism_columns():
+    def row(group, config, arm, it, auroc, auprc, n_mech=0, n_rej=0):
+        return dict(group=group, config=config, arm=arm, iteration=it, auroc=auroc, auprc=auprc, n_mech_cols=n_mech,
+                    n_clinical_rejected_by_nested_boruta=n_rej)
+    rows = pd.DataFrame(
+        [row("fatigue", "baseline_ext", "A", i, 0.80 + i / 100, 0.05) for i in (1, 2, 3)]
+        + [row("fatigue", "mechsig_viral", "B", 1, 0.82, 0.06, 2, 1),
+           row("fatigue", "mechsig_viral", "B", 2, 0.81, 0.04, 1, 0),
+           row("fatigue", "mechsig_viral", "B", 3, 0.80 + 3 / 100, 0.05, 0, 0)])   # no mechanism column: B = A
+    per = subtype_per_split(rows)
+    assert list(per.columns) == SUBTYPE_PER_SPLIT_COLUMNS
+    assert np.allclose(per.d_auroc, [0.01, -0.01, 0.0]) and np.allclose(per.d_auprc, [0.01, -0.01, 0.0])
+    summ = subtype_summary(per)
+    assert list(summ.columns) == SUBTYPE_SUMMARY_COLUMNS
+    s = summ.iloc[0]
+    assert s.n_splits == 3 and s.n_splits_zero_mech == 1
+    assert np.isclose(s["pct_splits_d_auroc>0"], 100 / 3) and np.isclose(s.median_d_auroc, 0.0)
+    bad = rows.copy()
+    bad.loc[bad.index[-1], "auroc"] = 0.84                                   # no mechanism column, yet B != A
+    with pytest.raises(AssertionError):
+        subtype_per_split(bad)

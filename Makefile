@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables nested nested-tables calibration symptom-groups descriptives paper figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables nested nested-tables nested-subtypes nested-subtypes-tables calibration symptom-groups descriptives paper figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -68,6 +68,17 @@ nested:           ## strictly nested incremental analysis, every run on one mach
 
 nested-tables:    ## tables of the nested analysis (fits nothing) -> results/nested/perc97/
 	$(PY) scripts/nested_tables.py
+
+nested-subtypes:  ## nested design on the symptom groups, one machine (LSF: hpc/submit_nested.sh subtypes)
+	for G in anxiety_depression cardiorespiratory cognitive fatigue gastrointestinal; do \
+	    PASC_NESTED_STRICT=1 $(PY) scripts/run_nested.py --cohort subtypes --group $$G --windows w0_90 --arms A && \
+	    PASC_NESTED_STRICT=1 $(PY) scripts/run_nested.py --cohort subtypes --group $$G --windows w0_90 \
+	        --configs mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all --arms B || exit 1; \
+	done
+	$(PY) scripts/nested_tables.py --subtypes
+
+nested-subtypes-tables:  ## tables of the symptom-group nested runs -> results/nested_subtypes/
+	$(PY) scripts/nested_tables.py --subtypes
 
 calibration:      ## calibration of both primary configurations at w0-90
 	PASC_CALIB_CONFIG=baseline_ext $(PY) scripts/run_calibration.py

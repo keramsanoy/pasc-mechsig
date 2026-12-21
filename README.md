@@ -117,11 +117,11 @@ The patient data cannot be shared, so the demo is the unit-test suite. It runs o
 and needs no database:
 
 ```bash
-python -m pytest                  # 48 tests, about 7 minutes
-python -m pytest -m "not slow"    # 42 tests, under a minute: skips the six complete Boruta + SHAP repeats
+python -m pytest                  # 50 tests, about 7 minutes
+python -m pytest -m "not slow"    # 44 tests, under a minute: skips the six complete Boruta + SHAP repeats
 ```
 
-Expected output is `48 passed` (plus library warnings). The times are from a clean install of the
+Expected output is `50 passed` (plus library warnings). The times are from a clean install of the
 pinned packages on the machine used for the analysis. The tests run
 
 * one complete modelling repeat: stratified split, 1:1 undersampling, prevalence filter, Boruta,
@@ -130,7 +130,8 @@ pinned packages on the machine used for the analysis. The tests run
   checks that both arms used the same patients and the same clinical columns,
 * the index-period split and its paired statistics,
 * the nested analysis: arm A refitted from scratch equals the main pipeline's fit, arm B keeps every
-  column of arm A and adds only mechanism columns, and its tables,
+  column of arm A and adds only mechanism columns, and its tables, including the symptom-group
+  withholding list read from `run_symptom_groups.py`,
 * the paired Wilcoxon tests with Benjamini–Hochberg correction and the calibration measures,
 * the configuration builder and the mechanism-indicator catalogue against the published feature
   definitions.
@@ -156,6 +157,7 @@ the steps that query the database. Everything else runs from the cached feature 
 | 11 | (db once) cohort characteristics and flow diagram | `make descriptives` | `results/descriptives/` | Table 1, Fig. 1a, Supplementary Table S1 |
 | 12 | values of Fig. 2, Supplementary Fig. S1 and Supplementary Tables S2 and S16 (fits nothing) | `make paper` | `results/paper/` | see below |
 | 13 | strictly nested incremental analysis, both estimators (needs steps 3 and 6) | `hpc/submit_nested.sh all`, then `make nested-tables`; see [below](#strictly-nested-incremental-analysis) | `results/nested/perc97/`, `results/nested_lgbm/perc97/` | |
+| 14 | nested design on the symptom groups at days 0–90 (needs step 10) | `hpc/submit_nested.sh subtypes`, then `make nested-subtypes-tables`; see [below](#nested-design-on-the-symptom-groups) | `results/nested_subtypes/` | Supplementary Table S17 |
 
 The feature definitions of Table 2, Supplementary Tables S3–S8 and Supplementary Data 1–3 are in
 `docs/FEATURE_CODINGS_REFERENCE.md` and `src/pasc/features/`.
@@ -355,6 +357,28 @@ absolute medians of every arm, arm A's reproduction of the saved baseline, the m
 accepted per split and in at least half of the splits, and the SHAP mechanism share and top ten
 features of the nested random forest.
 
+### Nested design on the symptom groups
+
+The exploratory subtype analysis (Supplementary Table S17) uses the same nested design in place of
+joint selection: `run_nested.py --cohort subtypes --group <group>` runs arms A and B on the matrix of
+`run_symptom_groups.py` (168,344 patients, every case first coded after day 90), with the group's
+label, days 0–90, the random forest, Boruta at perc 97 and the 100 seeded splits of the subtype run.
+The columns that restate a group's label definition are withheld from every arm; the list is read
+from `run_symptom_groups.py` itself. The subtype run saved no selections, so arm A is refitted and
+must reproduce that run's extended-baseline AUROC and AUPRC in every split; the jobs abort otherwise.
+Arm B adds, for `mechsig_viral`, `mechsig_immuno`, `mechsig_endo` and `mechsig_all`, the mechanism
+columns a second Boruta pass accepts. A split in which none is accepted has B = A.
+
+```bash
+hpc/submit_nested.sh subtypes                    # LSF: arm A per group, then arm B per group and set
+python scripts/nested_tables.py --subtypes       # once every job has finished
+```
+
+The tables go to `results/nested_subtypes/`: B − A per split (`nested_subtypes_per_split.csv`), per
+group and set the medians of arm A, B − A with its quartiles, the share of splits with B > A and the
+splits without an accepted mechanism column (`nested_subtypes_summary.csv`, no p-values), arm A's
+reproduction (`armA_subtype_reproduction.csv`) and the checks (`nested_subtypes_checks.csv`).
+
 ### Switches
 
 All are environment variables, and the defaults are the published settings.
@@ -407,6 +431,8 @@ results/
   nested/perc97/period_split/<stratum>/<window>/strict/   the same inside each index period
   nested/perc97/nested_*.csv                              scripts/nested_tables.py, both estimators
   nested_lgbm/perc97/                                     LightGBM rows of the nested analysis (same layout)
+  nested_subtypes/perc97/<group>/w0_90/strict/            nested design on the symptom groups, per split and arm
+  nested_subtypes/nested_subtypes_*.csv                   scripts/nested_tables.py --subtypes
 ```
 
 `results/` and `cohort_parquets/` must stay out of version control. The prediction files and the
@@ -488,7 +514,8 @@ pasc-mechsig/
 │   ├── lgbm_sets_tables.py             individual mechanism sets with LightGBM: regression check, tables
 │   ├── run_period_split.py             fixed-selection comparison refitted inside each index period
 │   ├── period_split_tables.py          its paired statistics, cohort per period, first PASC codes per quarter
-│   ├── run_nested.py                   strictly nested incremental analysis, random forest or LightGBM
+│   ├── run_nested.py                   strictly nested incremental analysis, random forest or LightGBM;
+│   │                                   --cohort subtypes: the symptom groups
 │   ├── nested_tables.py                its paired statistics, selections and SHAP
 │   ├── run_calibration.py              calibration and predictions at w0-90
 │   ├── run_symptom_groups.py     (db)  symptom-group models

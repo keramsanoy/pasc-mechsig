@@ -42,6 +42,9 @@ PERIOD_SPLIT_LGBM_RESULTS_DIR = ABLATION_LGBM_RESULTS_DIR / "perc97" / "period_s
 # The summary tables of both estimators go to the RF directory.
 NESTED_RESULTS_DIR = RESULTS_DIR / "nested"
 NESTED_LGBM_RESULTS_DIR = RESULTS_DIR / "nested_lgbm"
+# The same design on the symptom-group models of scripts/run_symptom_groups.py (Supplementary Table S17):
+# per-group runs under perc97/<group>/, summary tables at the top level.
+NESTED_SUBTYPE_RESULTS_DIR = RESULTS_DIR / "nested_subtypes"
 # Output of scripts/run_calibration.py (thesis 4.6, Table B.11, Figure B.1)
 CALIBRATION_RESULTS_DIR = RESULTS_DIR / "calibration"
 # Output of scripts/run_symptom_groups.py (thesis 4.7, Table B.12)

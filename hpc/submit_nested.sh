@@ -13,9 +13,13 @@
 #                                   #   3 _no_td / _no_eng, 4 early / late index periods, 6 arm C (all candidates)
 #                                   # each LightGBM job waits for the random-forest job whose selections it uses
 #   hpc/submit_nested.sh one <job name> <dependency or -> <run_nested.py arguments...>
-# Afterwards, once every job has finished: python scripts/nested_tables.py
+#   hpc/submit_nested.sh subtypes-smoke  # symptom groups (Table S17): 3 splits per group into _smoke/, then tables
+#   hpc/submit_nested.sh subtypes        # symptom groups: arm A per group, then arm B per group and configuration
+# Afterwards, once every job has finished: python scripts/nested_tables.py [--subtypes]
 #
-# PASC_NESTED_EXPECT (default 168345,2102) refuses a cohort cache of another size. LSF_WALL overrides 24:00.
+# PASC_NESTED_EXPECT (default 168345,2102; symptom groups 168344,2101) refuses a cohort cache of another size.
+# The symptom-group jobs run with PASC_NESTED_STRICT=1: arm A must reproduce the subtype run in every split.
+# LSF_WALL overrides 24:00.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +29,7 @@ source "$HERE/env.sh"
 TARGET="${1:?usage: hpc/submit_nested.sh smoke|all|one <name> <dependency|-> <args...>}"
 WINDOWS="w0_21 w0_30 w0_60 w0_90 w30_60 w60_90"
 EXPECT="${PASC_NESTED_EXPECT:-168345,2102}"
+STRICT=0
 mkdir -p "$REPO_DIR/logs"
 
 # submit <job name> <dependency or -> <command>; prints the LSF job id
@@ -38,7 +43,7 @@ submit() {
          -R "span[hosts=1]" -R "rusage[mem=32000]" \
          "source ~/.bashrc; conda activate $CONDA_ENV; \
           export PYTHONNOUSERSITE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-                 PASC_NESTED_WORKERS=15 PASC_SKIP_EXISTING=1 PASC_NESTED_EXPECT=$EXPECT \
+                 PASC_NESTED_WORKERS=15 PASC_SKIP_EXISTING=1 PASC_NESTED_EXPECT=$EXPECT PASC_NESTED_STRICT=$STRICT \
                  ${PASC_NESTED_MAX_ITERS:+PASC_NESTED_MAX_ITERS=$PASC_NESTED_MAX_ITERS}; \
           cd $REPO_DIR; $cmd" \
       | tee /dev/stderr | sed -n 's/^Job <\([0-9]*\)>.*/\1/p'
@@ -94,9 +99,37 @@ smoke() {
          python scripts/nested_tables.py --smoke" >/dev/null
 }
 
+SUB_GROUPS="anxiety_depression cardiorespiratory cognitive fatigue gastrointestinal"
+SUB_CONFIGS="mechsig_viral mechsig_immuno mechsig_endo mechsig_all"
+
+subtypes() {
+    # Supplementary Table S17: per symptom group arm A (refitted, checked against the subtype run), then
+    # arm B per configuration on arm A's selections
+    EXPECT="${PASC_NESTED_EXPECT:-168344,2101}" STRICT=1
+    local R="$RUN --cohort subtypes --windows w0_90"
+    for G in $SUB_GROUPS; do
+        submit "nested_sub_A_$G" - "$R --group $G --arms A" >/dev/null
+        for C in $SUB_CONFIGS; do
+            submit "nested_sub_B_${C}_$G" "done(nested_sub_A_$G)" "$R --group $G --configs $C --arms B" >/dev/null
+        done
+    done
+}
+
+subtypes_smoke() {
+    EXPECT="${PASC_NESTED_EXPECT:-168344,2101}" STRICT=1
+    local R="$RUN --cohort subtypes --windows w0_90" cmd=""
+    for G in $SUB_GROUPS; do
+        cmd+="$R --group $G --arms A && $R --group $G --configs ${SUB_CONFIGS// /,} --arms B && "
+    done
+    PASC_NESTED_MAX_ITERS="${PASC_NESTED_MAX_ITERS:-3}" submit nested_sub_smoke - \
+        "${cmd}python scripts/nested_tables.py --subtypes --smoke" >/dev/null
+}
+
 case "$TARGET" in
     smoke) smoke ;;
     all) all ;;
+    subtypes) subtypes ;;
+    subtypes-smoke) subtypes_smoke ;;
     one) shift; NAME="${1:?job name}"; DEP="${2:?dependency or -}"; shift 2; submit "$NAME" "$DEP" "$RUN $*" >/dev/null ;;
     *) echo "unknown target $TARGET" >&2; exit 1 ;;
 esac

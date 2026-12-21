@@ -32,6 +32,17 @@ DESIGN (per window and split i, seed 42 + 1000*i, the main pipeline's split and 
                     another window; where no post-acute sub-window fits inside the window (end <= day 30) every
                     f_comp_td_* composite must be zero.
 
+SYMPTOM GROUPS (--cohort subtypes --group <g>; Supplementary Table S17)
+                    the same arms, selection and fitting on the matrix of scripts/run_symptom_groups.py
+                    (cohort_parquets/subtype_enhanced_w0_90_strict.parquet + results/symptom_groups/subtype_labels.parquet),
+                    label = label_<g>, the group's SUBTYPE_FEATURE_BLOCKLIST withheld from every arm (read from that
+                    script), random forest, w0_90, full cohort. That run saved no selections, so arm A is refitted
+                    and checked against its saved AUROC/AUPRC per split (results/symptom_groups/perc97/w0_90/
+                    baseline_ext/iterations_<g>.csv); candidate counts, withheld columns, case count and seeds are
+                    checked against every configuration's saved run, and every case's first PASC code must fall
+                    after the feature window. Output under results/nested_subtypes/perc97/<g>/; tables:
+                    python scripts/nested_tables.py --subtypes
+
 OUTPUT  <root>/<window>/strict/  (full cohort)   or   <root>/period_split/<stratum>/<window>/strict/
   armA_<reference>.csv     + armA_columns_<reference>.json      arm A rows / selections
   nested_<config>.csv      + nested_columns_<config>.json       arm B rows / nested selections
@@ -45,7 +56,10 @@ USAGE
   python scripts/run_nested.py --windows w0_90 --configs mechsig_all,mechsig_all_no_td,mechsig_all_no_eng --arms A,C
   python scripts/run_nested.py --windows w0_90 --stratum early --arms A,B              # index-period stratum
   python scripts/run_nested.py --estimator lgbm --windows w0_90 --configs mechsig_all --arms A,B,C
+  python scripts/run_nested.py --cohort subtypes --group fatigue --windows w0_90 --arms A
+  python scripts/run_nested.py --cohort subtypes --group fatigue --windows w0_90 --configs mechsig_viral --arms B
   hpc/submit_nested.sh all                                                            # every job on LSF
+  hpc/submit_nested.sh subtypes                                                       # the symptom-group jobs
 
 ENVIRONMENT
   PASC_NESTED_WORKERS     default min(15, LSB_DJOB_NUMPROC-1)
@@ -53,7 +67,8 @@ ENVIRONMENT
   PASC_SKIP_EXISTING      default 1: resume, skipping splits already on disk
   PASC_NESTED_STRICT      default 0: 1 aborts when arm A does not reproduce the saved fit
   PASC_NESTED_REPRO_TOL   default 1e-6
-  PASC_NESTED_EXPECT="rows,positives"  refuse a cache whose whole cohort differs (published: 168345,2102)
+  PASC_NESTED_EXPECT="rows,positives"  refuse a cache whose whole cohort differs (published: 168345,2102;
+                          symptom-group matrix: 168344,2101)
   --verify-selection      arm A on the full cohort: refit Boruta from scratch and record whether it equals the
                           saved selection (the code path the index-period strata use)
 """
@@ -84,13 +99,14 @@ from joblib import Parallel, delayed
 import _bootstrap  # noqa: E402,F401  (makes `pasc` importable from a plain clone)
 from pasc.config.paths import (  # noqa: E402
     REPO_ROOT, COHORT_DIR as _COHORT_DIR, MAIN_RESULTS_DIR, ABLATION_LGBM_RESULTS_DIR, NESTED_RESULTS_DIR,
-    NESTED_LGBM_RESULTS_DIR,
+    NESTED_LGBM_RESULTS_DIR, NESTED_SUBTYPE_RESULTS_DIR, SYMPTOM_GROUP_RESULTS_DIR,
 )
 from pasc.features.enhanced import build_enhanced_model_configs  # noqa: E402
 from pasc.modeling import pipeline as _pipeline  # noqa: E402
 from pasc.analysis.nested import (  # noqa: E402
-    ARM_FILE, ARMS, NESTED_CONFIGS, NESTED_REFERENCE, SHAP_CONFIGS, check_against_rf_row, columns_record,
-    mechanism_candidates, nested_row_columns, nested_rows, run_nested_split,
+    ARM_FILE, ARMS, NESTED_CONFIGS, NESTED_REFERENCE, SHAP_CONFIGS, SUBTYPE_CONFIGS, SUBTYPE_GROUPS,
+    check_against_rf_row, columns_record, mechanism_candidates, nested_row_columns, nested_rows, run_nested_split,
+    subtype_blocklist_from_source,
 )
 from pasc.analysis.period import PERIOD_CUTOFF, STRATA, assign_period  # noqa: E402
 
@@ -107,11 +123,25 @@ _ap.add_argument("--stratum", choices=("all",) + tuple(STRATA), default="all",
 _ap.add_argument("--verify-selection", action="store_true",
                  help="arm A, full cohort: refit Boruta from scratch and compare with the saved selection")
 _ap.add_argument("--out-dir", default=None, help="root to write to instead of results/nested[_lgbm]/perc97")
+_ap.add_argument("--cohort", choices=("main", "subtypes"), default="main",
+                 help="main = the PASC cohort; subtypes = one symptom group of scripts/run_symptom_groups.py")
+_ap.add_argument("--group", choices=SUBTYPE_GROUPS, default=None, help="symptom group (--cohort subtypes)")
 _ARGS = _ap.parse_args()
 
 ESTIMATOR = _ARGS.estimator
 MODEL_TYPE = "LGBM" if ESTIMATOR == "lgbm" else "RF"
 STRATUM = _ARGS.stratum
+COHORT = _ARGS.cohort
+GROUP = _ARGS.group
+if COHORT == "subtypes":
+    if GROUP is None:
+        raise SystemExit("--cohort subtypes needs --group")
+    if MODEL_TYPE != "RF" or STRATUM != "all" or _ARGS.verify_selection:
+        raise SystemExit("--cohort subtypes: random forest, full cohort, no --verify-selection")
+elif GROUP is not None:
+    raise SystemExit("--group needs --cohort subtypes")
+# arm A's selection is on disk only for the main run's full cohort; everywhere else it is refitted
+HAVE_SAVED_SELECTION = COHORT == "main" and STRATUM == "all"
 COHORT_MODE = "strict"
 N_ITERATIONS = 100
 RANDOM_STATE_BASE = 42
@@ -126,7 +156,9 @@ ALL_WINDOWS = ["w0_21", "w0_30", "w0_60", "w0_90", "w30_60", "w60_90"]
 WINDOWS = [w.strip() for w in _ARGS.windows.split(",") if w.strip()]
 CONFIGS = [c.strip() for c in _ARGS.configs.split(",") if c.strip()]
 ARMS_RUN = [a for a in ARMS if a in {x.strip().upper() for x in _ARGS.arms.split(",")}]
-for _bad, _known in ((set(WINDOWS) - set(ALL_WINDOWS), ALL_WINDOWS), (set(CONFIGS) - set(NESTED_CONFIGS), NESTED_CONFIGS)):
+_KNOWN_CONFIGS = SUBTYPE_CONFIGS if COHORT == "subtypes" else NESTED_CONFIGS
+_KNOWN_WINDOWS = ["w0_90"] if COHORT == "subtypes" else ALL_WINDOWS    # the subtype run fitted w0_90 only
+for _bad, _known in ((set(WINDOWS) - set(_KNOWN_WINDOWS), _KNOWN_WINDOWS), (set(CONFIGS) - set(_KNOWN_CONFIGS), _KNOWN_CONFIGS)):
     if _bad:
         raise SystemExit(f"unknown window or configuration: {sorted(_bad)}; known: {list(_known)}")
 if not ARMS_RUN:
@@ -151,6 +183,13 @@ N_ITER_RUN = MAX_ITERS if MAX_ITERS else N_ITERATIONS
 if MAX_ITERS:   # partial probes never land in the real tree
     OUT_ROOT = os.path.join(OUT_ROOT, "_smoke")
     RF_ROOT = os.path.join(RF_ROOT, "_smoke")
+if COHORT == "subtypes":   # results/nested_subtypes/perc97[/_smoke]/<group>
+    OUT_ROOT = os.path.join(_ARGS.out_dir or os.path.join(str(NESTED_SUBTYPE_RESULTS_DIR), f"perc{BORUTA_PERC}"),
+                            *(["_smoke"] if MAX_ITERS else []), GROUP)
+    RF_ROOT = OUT_ROOT
+SUBTYPE_SCRIPT = os.path.join(BASE, "scripts", "run_symptom_groups.py")
+SUBTYPE_SAVED_DIR = os.path.join(str(SYMPTOM_GROUP_RESULTS_DIR), f"perc{BORUTA_PERC}")
+SUBTYPE_LABELS = os.path.join(str(SYMPTOM_GROUP_RESULTS_DIR), "subtype_labels.parquet")
 _expect = os.environ.get("PASC_NESTED_EXPECT", "").strip()
 EXPECTED_N_ROWS, EXPECTED_N_POS = (tuple(int(x) for x in _expect.split(",")) if _expect else (None, None))
 
@@ -252,6 +291,107 @@ def load_window(window, dates=None):
                 n_rows=n, n_pos=n_pos, n_stratum=int(mask.sum()), n_stratum_pos=int(y.sum()))
 
 
+def saved_subtype_rows(window, config):
+    """The current subtype run's random-forest rows of one configuration for GROUP (seeds checked)."""
+    path = os.path.join(SUBTYPE_SAVED_DIR, window, config, f"iterations_{GROUP}.csv")
+    if not os.path.exists(path):
+        die(f"missing subtype-run reference {path}")
+    d = pd.read_csv(path)
+    d = d[d["model"] == "RF"] if "model" in d.columns else d
+    bad = d[d["seed"].astype(int) != RANDOM_STATE_BASE + 1000 * d["iteration"].astype(int)]
+    if len(bad) or d["iteration"].duplicated().any():
+        die(f"{path}: seeds or iterations are not those of the pipeline")
+    return d
+
+
+def load_subtype_window(window):
+    """One symptom group's matrix as scripts/run_symptom_groups.py builds it for modelling (PASC_REEXTRACT=0):
+    the cached subtype matrix without the calendar column, the subtype labels merged on person_id (left join,
+    missing = 0), label = label_<group>, the group's blocklisted columns removed from every configuration.
+    Checked against every configuration's saved run: candidate count, withheld columns, case count and seeds."""
+    start, end = window_bounds(window)
+    if end > MAX_WINDOW_END_DAY or start >= end:
+        die(f"{window}: window must end by day {MAX_WINDOW_END_DAY}")
+    pq_path = os.path.join(COHORT_DIR, f"subtype_enhanced_{window}_{COHORT_MODE}.parquet")
+    fam_path = os.path.join(COHORT_DIR, f"subtype_enhanced_{window}_{COHORT_MODE}_families.json")
+    for p in (pq_path, fam_path, SUBTYPE_LABELS, SUBTYPE_SCRIPT, COHORT_TABLE):
+        if not os.path.exists(p):
+            die(f"missing input: {p}")
+    schema = list(pyarrow_pq.ParquetFile(pq_path).schema_arrow.names)
+    available = set(schema) - set(CALENDAR_DROP_COLS)
+    with open(fam_path) as fh:
+        families = json.load(fh)
+    configs = build_enhanced_model_configs(families)
+    with open(SUBTYPE_SCRIPT) as fh:
+        _, resolve_blocklist = subtype_blocklist_from_source(fh.read())
+    labels = pd.read_parquet(SUBTYPE_LABELS)
+    label_col = f"label_{GROUP}"
+    if labels["person_id"].duplicated().any():
+        die(f"{SUBTYPE_LABELS}: person_id is not unique")
+
+    # as the subtype run: resolved against the whole modelling table, then intersected with each configuration
+    blocked = resolve_blocklist(GROUP, [c for c in schema if c not in CALENDAR_DROP_COLS]
+                                + [c for c in labels.columns if c != "person_id"])
+    cols, dropped = {}, {}
+    for k in set(CONFIGS) | set(REFERENCES):
+        base = [c for c in configs[k] if c in available and c not in CALENDAR_DROP_COLS]
+        dropped[k] = [c for c in blocked if c in base]
+        cols[k] = [c for c in base if c not in set(dropped[k])]
+    mech = {c: mechanism_candidates(cols[c], cols[NESTED_REFERENCE[c]]) for c in CONFIGS}
+
+    tokens = sorted({f"w{a}_{b}" for c in schema for a, b in re.findall(r"w(\d+)_(\d+)", c)})
+    if any(t != window for t in tokens):
+        die(f"{window}: column names refer to other windows: {tokens}")
+    td = [c for c in schema if c.startswith("f_comp_td_")]
+    needed = list(dict.fromkeys(c for k in cols for c in cols[k]))
+    df = pd.read_parquet(pq_path, columns=["person_id", "label"] + needed)
+    td_nonzero = int((pd.read_parquet(pq_path, columns=td).fillna(0) != 0).any(axis=0).sum()) if td else 0
+    if df["person_id"].duplicated().any():
+        die(f"{pq_path}: person_id is not unique")
+    lab = df[["person_id", "label"]].merge(labels[["person_id", label_col]], on="person_id", how="left",
+                                           validate="one_to_one")
+    y = lab[label_col].fillna(0).astype(int).to_numpy()
+    n, n_pos = len(df), int(df["label"].sum())
+    if EXPECTED_N_ROWS is not None and (n != EXPECTED_N_ROWS or n_pos != EXPECTED_N_POS):
+        die(f"{pq_path} has {n} rows / {n_pos} cases, expected {EXPECTED_N_ROWS} / {EXPECTED_N_POS}")
+    if (y > lab["label"].to_numpy()).any():
+        die(f"{GROUP}: a group case is not a PASC case")
+
+    # every case's first PASC code after the feature window (the strict > 90-day coding rule)
+    coh = pd.read_parquet(COHORT_TABLE, columns=["person_id", "covid_index_date", "first_pacs_date"])
+    cases = df.loc[df["label"] == 1, ["person_id"]].merge(coh, on="person_id", how="left", validate="one_to_one")
+    days = (pd.to_datetime(cases["first_pacs_date"]) - pd.to_datetime(cases["covid_index_date"])).dt.days
+    if days.isna().any() or (days <= end).any():
+        die(f"{window}: {int(days.isna().sum() + (days <= end).sum())} cases coded by day {end} or undated")
+
+    # the candidate pools, withheld columns and case count of the saved subtype run
+    for k in cols:
+        s = saved_subtype_rows(window, k)
+        saved_drop = s["features_dropped"].fillna("").astype(str).iloc[0]
+        if int(s["n_features_initial"].iloc[0]) != len(cols[k]) or saved_drop != ";".join(dropped[k]):
+            die(f"{GROUP}/{window}/{k}: {len(cols[k])} columns withholding {dropped[k]}, but the subtype run had "
+                f"{int(s['n_features_initial'].iloc[0])} withholding {saved_drop!r}")
+        if int(s["n_positive"].iloc[0]) != int(y.sum()):
+            die(f"{GROUP}/{window}/{k}: {int(y.sum())} cases, the subtype run modelled {int(s['n_positive'].iloc[0])}")
+
+    WINDOW_CHECKS[window] = dict(start_day=start, end_day=end, ends_by_day_90=end <= MAX_WINDOW_END_DAY,
+                                 window_tokens_in_column_names=tokens, n_td_composites=len(td),
+                                 td_composites_nonzero=td_nonzero, td_gate_checked=end <= POST_ACUTE_START_DAY,
+                                 group=GROUP, n_cases_group=int(y.sum()), n_cases_saved_run=int(y.sum()),
+                                 min_days_to_first_pasc_code=int(days.min()), group_cases_are_pasc_cases=True,
+                                 withheld_columns={k: dropped[k] for k in sorted(dropped)},
+                                 candidates_match_saved_run=True)
+    X = np.ascontiguousarray(df[needed].to_numpy(dtype=np.float32))
+    return dict(window=window, X=X, y=y, ids=df["person_id"].to_numpy(), feature_names=needed, cols=cols,
+                mech=mech, forced=families.get("engagement_controls", []) or None, parquet=pq_path,
+                n_rows=n, n_pos=n_pos, n_stratum=n, n_stratum_pos=int(y.sum()))
+
+
+def saved_subtype_fit(window, reference):
+    """What arm A must reproduce: {iteration: (auroc, auprc)} of the subtype run's extended baseline."""
+    return {int(r.iteration): (float(r.auroc), float(r.auprc)) for r in saved_subtype_rows(window, reference).itertuples()}
+
+
 def stratum_dir(root, window):
     if STRATUM == "all":
         return os.path.join(root, window, COHORT_MODE)
@@ -300,8 +440,9 @@ def rf_rows(window, arm, name):
 
 
 def clinical_selection(window, reference):
-    """Arm A's selection per split: the main run's (full cohort) or the stratum's random-forest refit."""
-    if STRATUM == "all":
+    """Arm A's selection per split: the main run's (full cohort) or the random-forest refit (index-period
+    stratum, symptom group)."""
+    if HAVE_SAVED_SELECTION:
         return {i: v[0] for i, v in saved_rf_selection(window, reference).items()}
     path = os.path.join(stratum_dir(RF_ROOT, window), f"{ARM_FILE['A']}_columns_{reference}.json")
     if not os.path.exists(path):
@@ -345,14 +486,15 @@ def run_arm(wd, arm, config, reference):
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"{ARM_FILE[arm]}_{name}.csv")
     cols_path = os.path.join(out_dir, f"{ARM_FILE[arm]}_columns_{name}.json")
-    want_shap = MODEL_TYPE == "RF" and arm == "B" and config in SHAP_CONFIGS and STRATUM == "all"
+    want_shap = (MODEL_TYPE == "RF" and arm == "B" and config in SHAP_CONFIGS and STRATUM == "all"
+                 and COHORT == "main")
     shap_path = os.path.join(out_dir, f"shap_nested_{config}_RF.csv") if want_shap else None
 
     iterations = list(range(1, N_ITER_RUN + 1))
     done = _done(out_path)
     todo = [i for i in iterations if i not in done]
     RUN_COUNTS[out_path] = dict(fitted_this_run=len(todo), on_disk_before=len(done))
-    tag = f"{STRATUM}/{window}/{name} arm {arm} {MODEL_TYPE}"
+    tag = f"{GROUP + '/' if GROUP else ''}{STRATUM}/{window}/{name} arm {arm} {MODEL_TYPE}"
     print(f"\n[{tag}] {len(todo)} of {len(iterations)} splits to run ({len(done)} on disk) | {WORKERS} workers",
           flush=True)
     if not todo:
@@ -362,19 +504,21 @@ def run_arm(wd, arm, config, reference):
     mech = wd["mech"][config] if arm != "A" else []
     forced = None if reference.endswith("_no_eng") else wd["forced"]
 
-    # arm A's selection: given (main run / stratum refit) unless this is the random-forest arm A of a stratum,
-    # or the full-cohort arm A with --verify-selection (refitted, then compared with the saved selection)
-    refit_a = MODEL_TYPE == "RF" and arm == "A" and (STRATUM != "all" or _ARGS.verify_selection)
+    # arm A's selection: given (main run / refit on disk) unless this is the random-forest arm A of a stratum or
+    # symptom group, or the full-cohort arm A with --verify-selection (refitted, then compared with the saved one)
+    refit_a = MODEL_TYPE == "RF" and arm == "A" and (not HAVE_SAVED_SELECTION or _ARGS.verify_selection)
     clin_sel = clinical_selection(window, reference)
-    saved_sel = clin_sel if (refit_a and STRATUM == "all") else {}
+    saved_sel = clin_sel if (refit_a and HAVE_SAVED_SELECTION) else {}
     if not refit_a:
         miss = [i for i in todo if i not in clin_sel]
         if miss:
             die(f"[{tag}] no arm A selection for splits {miss[:5]}: run arm A of the random forest first")
 
-    # what arm A must reproduce (full cohort only)
+    # what arm A must reproduce (main run's full cohort; the subtype run's extended baseline)
     saved_fit = {}
-    if arm == "A" and STRATUM == "all":
+    if arm == "A" and COHORT == "subtypes":
+        saved_fit = saved_subtype_fit(window, reference)
+    elif arm == "A" and STRATUM == "all":
         if MODEL_TYPE == "RF":
             saved_fit = {i: v[1] for i, v in saved_rf_selection(window, reference).items()}
         else:
@@ -527,7 +671,7 @@ def write_manifest(window_detail, paths):
         purpose="Strictly nested incremental analysis: arm A = extended clinical baseline (own Boruta selection), "
                 "arm B = all arm A columns + mechanism columns accepted by a second Boruta pass on [arm A columns + "
                 "mechanism candidates], arm C = all arm A columns + every mechanism candidate",
-        model=MODEL_TYPE, stratum=STRATUM,
+        model=MODEL_TYPE, stratum=STRATUM, cohort=COHORT, group=GROUP,
         stratum_rule={"all": "all index dates", "early": f"covid_index_date < {PERIOD_CUTOFF.date()}",
                       "late": f"covid_index_date >= {PERIOD_CUTOFF.date()}"}[STRATUM],
         windows=WINDOWS, configs={c: NESTED_REFERENCE[c] for c in CONFIGS}, arms=ARMS_RUN,
@@ -536,8 +680,8 @@ def write_manifest(window_detail, paths):
         selection=dict(prevalence_filter="< 1 % on the balanced training rows", boruta_perc=BORUTA_PERC,
                        boruta_max_iter=BORUTA_MAX_ITER, boruta_n_estimators=BORUTA_N_ESTIMATORS, boruta_max_depth=7,
                        forced="engagement controls (none for _no_eng)",
-                       arm_a=("main run features_<reference>_RF.json" if STRATUM == "all"
-                              else "refitted on the stratum's balanced training rows"),
+                       arm_a=("main run features_<reference>_RF.json" if HAVE_SAVED_SELECTION
+                              else "refitted on the balanced training rows (stratum / symptom group)"),
                        arm_b="Boruta on [arm A columns + mechanism candidates]; every arm A column kept"),
         **est, calendar_drop_cols=CALENDAR_DROP_COLS, verify_selection=_ARGS.verify_selection,
         strict_reproduction=STRICT, reproduction_tolerance=REPRO_TOL, reproduction=REPRO, window_checks=WINDOW_CHECKS,
@@ -546,7 +690,8 @@ def write_manifest(window_detail, paths):
         repeats={os.path.relpath(p, BASE): dict(**RUN_COUNTS.get(p, {}), on_disk_after=_rows_on_disk(p)) for p in paths},
     )
     cfg = "+".join(CONFIGS) if len(CONFIGS) <= 3 else f"{len(CONFIGS)}configs"
-    name = f"manifest_{ESTIMATOR}_{STRATUM}_{'+'.join(WINDOWS)}_{cfg}_{''.join(ARMS_RUN)}.json"
+    who = f"{COHORT}_{GROUP}" if COHORT == "subtypes" else STRATUM
+    name = f"manifest_{ESTIMATOR}_{who}_{'+'.join(WINDOWS)}_{cfg}_{''.join(ARMS_RUN)}.json"
     path = os.path.join(OUT_ROOT, "manifests", name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -557,7 +702,8 @@ def write_manifest(window_detail, paths):
 def main():
     os.makedirs(OUT_ROOT, exist_ok=True)
     print("=" * 78)
-    print(f"NESTED INCREMENTAL ANALYSIS | estimator {MODEL_TYPE} | stratum {STRATUM}")
+    print(f"NESTED INCREMENTAL ANALYSIS | estimator {MODEL_TYPE} | stratum {STRATUM}"
+          f"{f' | symptom group {GROUP}' if GROUP else ''}")
     print("=" * 78)
     print(f"  versions : {package_versions()}\n  windows  : {WINDOWS}\n  configs  : {CONFIGS}\n"
           f"  arms     : {ARMS_RUN}\n  splits   : {N_ITER_RUN}\n  workers  : {WORKERS}\n"
@@ -565,7 +711,7 @@ def main():
     dates = load_index_dates() if STRATUM != "all" else None
     window_detail, paths = {}, []
     for window in WINDOWS:
-        wd = load_window(window, dates)
+        wd = load_subtype_window(window) if COHORT == "subtypes" else load_window(window, dates)
         print(f"\n{'=' * 78}\nWINDOW {window}: {wd['n_rows']} rows, {wd['n_pos']} positives | stratum {STRATUM}: "
               f"{wd['n_stratum']} rows, {wd['n_stratum_pos']} positives | checks {WINDOW_CHECKS[window]}", flush=True)
         window_detail[window] = dict(parquet=os.path.relpath(wd["parquet"], BASE), n_rows=wd["n_rows"],
@@ -583,7 +729,7 @@ def main():
     write_manifest(window_detail, paths)
     if WARNINGS:
         print(f"\nWARNINGS ({len(WARNINGS)}):\n  " + "\n  ".join(WARNINGS[:50]), flush=True)
-    print("\nDone. Next: python scripts/nested_tables.py", flush=True)
+    print(f"\nDone. Next: python scripts/nested_tables.py{' --subtypes' if GROUP else ''}", flush=True)
 
 
 if __name__ == "__main__":

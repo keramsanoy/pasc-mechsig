@@ -544,3 +544,88 @@ def shap_top_features(shap: pd.DataFrame, mech_columns: set, n_splits: int, top:
     agg.insert(0, "rank", range(1, len(agg) + 1))
     agg["is_mechanism"] = agg.feature.isin(mech_columns)
     return agg[["rank", "feature", "is_mechanism", "mean_abs_shap_over_splits", "n_splits_selected"]]
+
+
+# ---------------------------------------------------------------------------- symptom groups (Table S17)
+
+SUBTYPE_GROUPS = ("anxiety_depression", "cardiorespiratory", "cognitive", "fatigue", "gastrointestinal")
+SUBTYPE_CONFIGS = ("mechsig_viral", "mechsig_immuno", "mechsig_endo", "mechsig_all")
+SUBTYPE_PER_SPLIT_COLUMNS = ["group", "config", "split", "auroc_A", "auroc_B", "auprc_A", "auprc_B", "d_auroc",
+                             "d_auprc", "n_mech_selected", "n_clin_rejected_in_run2"]
+SUBTYPE_SUMMARY_COLUMNS = [
+    "group", "config", "n_splits", "median_auroc_A", "median_auprc_A", "median_auroc_B", "median_auprc_B",
+    "median_d_auroc", "q25_d_auroc", "q75_d_auroc", "pct_splits_d_auroc>0",
+    "median_d_auprc", "q25_d_auprc", "q75_d_auprc", "pct_splits_d_auprc>0", "n_splits_zero_mech",
+]
+
+
+def subtype_blocklist_from_source(source: str):
+    """(SUBTYPE_FEATURE_BLOCKLIST, resolve_blocklist) as defined in scripts/run_symptom_groups.py.
+
+    That script runs its whole analysis at import, so its two definitions are read from its source text: the
+    dict literal by ``ast.literal_eval`` and the function by compiling its own ``def`` node. The nested subtype
+    run therefore withholds exactly the columns the current subtype run withholds, from one definition.
+    """
+    import ast
+    import re
+
+    tree = ast.parse(source)
+    blocklist, fn_node = None, None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "SUBTYPE_FEATURE_BLOCKLIST"
+                                                for t in node.targets):
+            blocklist = ast.literal_eval(node.value)
+        elif isinstance(node, ast.FunctionDef) and node.name == "resolve_blocklist":
+            fn_node = node
+    if blocklist is None or fn_node is None:
+        raise ValueError("SUBTYPE_FEATURE_BLOCKLIST or resolve_blocklist not found in the subtype script")
+    namespace = {"_re": re, "SUBTYPE_FEATURE_BLOCKLIST": blocklist}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<run_symptom_groups.resolve_blocklist>", "exec"),
+         namespace)
+    return blocklist, namespace["resolve_blocklist"]
+
+
+def subtype_per_split(rows: pd.DataFrame) -> pd.DataFrame:
+    """One row per (group, configuration, split): arm A and arm B of the same split side by side.
+
+    ``rows`` are run_nested.py rows of the symptom-group runs with a ``group`` column. Raises when an arm B row
+    has no arm A row, or when a split without accepted mechanism columns has a non-zero difference (arm B is
+    then arm A's columns on the same rows and seed, so the fits are identical).
+    """
+    a = rows[rows.arm == "A"].set_index(["group", "iteration"])
+    if not a.index.is_unique:
+        raise AssertionError("duplicate arm A rows")
+    out = []
+    for r in rows[rows.arm == "B"].to_dict("records"):
+        k = (r["group"], int(r["iteration"]))
+        if k not in a.index:
+            raise AssertionError(f"{r['group']}/{r['config']} split {k[1]}: no arm A row")
+        ra = a.loc[k]
+        n_mech = int(r["n_mech_cols"])
+        d_auroc, d_auprc = float(r["auroc"]) - float(ra["auroc"]), float(r["auprc"]) - float(ra["auprc"])
+        if n_mech == 0 and (d_auroc != 0 or d_auprc != 0):
+            raise AssertionError(f"{r['group']}/{r['config']} split {k[1]}: no mechanism column but B != A")
+        out.append(dict(group=r["group"], config=r["config"], split=k[1], auroc_A=float(ra["auroc"]),
+                        auroc_B=float(r["auroc"]), auprc_A=float(ra["auprc"]), auprc_B=float(r["auprc"]),
+                        d_auroc=d_auroc, d_auprc=d_auprc, n_mech_selected=n_mech,
+                        n_clin_rejected_in_run2=int(r["n_clinical_rejected_by_nested_boruta"])))
+    out = pd.DataFrame(out, columns=SUBTYPE_PER_SPLIT_COLUMNS)
+    order = {g: k for k, g in enumerate(SUBTYPE_GROUPS)}, {c: k for k, c in enumerate(SUBTYPE_CONFIGS)}
+    return (out.assign(_g=out.group.map(order[0]), _c=out.config.map(order[1]))
+            .sort_values(["_g", "_c", "split"]).drop(columns=["_g", "_c"]).reset_index(drop=True))
+
+
+def subtype_summary(per_split: pd.DataFrame) -> pd.DataFrame:
+    """Per (group, configuration): arm A and arm B medians, B - A median and quartiles, % of splits with B > A
+    and the number of splits in which the second Boruta pass accepted no mechanism column. No p-values."""
+    out = []
+    for (g, c), d in per_split.groupby(["group", "config"], sort=False):
+        row = dict(group=g, config=c, n_splits=len(d), median_auroc_A=d.auroc_A.median(),
+                   median_auprc_A=d.auprc_A.median(), median_auroc_B=d.auroc_B.median(),
+                   median_auprc_B=d.auprc_B.median(), n_splits_zero_mech=int((d.n_mech_selected == 0).sum()))
+        for m in ("auroc", "auprc"):
+            x = d[f"d_{m}"]
+            row.update({f"median_d_{m}": x.median(), f"q25_d_{m}": x.quantile(.25), f"q75_d_{m}": x.quantile(.75),
+                        f"pct_splits_d_{m}>0": 100 * float((x > 0).mean())})
+        out.append(row)
+    return pd.DataFrame(out, columns=SUBTYPE_SUMMARY_COLUMNS)
