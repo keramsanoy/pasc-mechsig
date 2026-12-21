@@ -117,11 +117,11 @@ The patient data cannot be shared, so the demo is the unit-test suite. It runs o
 and needs no database:
 
 ```bash
-python -m pytest                  # 42 tests, about 7 minutes
-python -m pytest -m "not slow"    # 37 tests, under a minute: skips the five complete Boruta + SHAP repeats
+python -m pytest                  # 48 tests, about 7 minutes
+python -m pytest -m "not slow"    # 42 tests, under a minute: skips the six complete Boruta + SHAP repeats
 ```
 
-Expected output is `42 passed` (plus library warnings). The times are from a clean install of the
+Expected output is `48 passed` (plus library warnings). The times are from a clean install of the
 pinned packages on the machine used for the analysis. The tests run
 
 * one complete modelling repeat: stratified split, 1:1 undersampling, prevalence filter, Boruta,
@@ -129,6 +129,8 @@ pinned packages on the machine used for the analysis. The tests run
 * the fixed-selection comparison with the random forest and with LightGBM, including the per-pair
   checks that both arms used the same patients and the same clinical columns,
 * the index-period split and its paired statistics,
+* the nested analysis: arm A refitted from scratch equals the main pipeline's fit, arm B keeps every
+  column of arm A and adds only mechanism columns, and its tables,
 * the paired Wilcoxon tests with Benjamini–Hochberg correction and the calibration measures,
 * the configuration builder and the mechanism-indicator catalogue against the published feature
   definitions.
@@ -153,6 +155,7 @@ the steps that query the database. Everything else runs from the cached feature 
 | 10 | (db once) exploratory subtype analysis at days 0–90 | `make symptom-groups` | `results/symptom_groups/` | Supplementary Table S17 |
 | 11 | (db once) cohort characteristics and flow diagram | `make descriptives` | `results/descriptives/` | Table 1, Fig. 1a, Supplementary Table S1 |
 | 12 | values of Fig. 2, Supplementary Fig. S1 and Supplementary Tables S2 and S16 (fits nothing) | `make paper` | `results/paper/` | see below |
+| 13 | strictly nested incremental analysis, both estimators (needs steps 3 and 6) | `hpc/submit_nested.sh all`, then `make nested-tables`; see [below](#strictly-nested-incremental-analysis) | `results/nested/perc97/`, `results/nested_lgbm/perc97/` | |
 
 The feature definitions of Table 2, Supplementary Tables S3–S8 and Supplementary Data 1–3 are in
 `docs/FEATURE_CODINGS_REFERENCE.md` and `src/pasc/features/`.
@@ -314,6 +317,44 @@ done; done
 python scripts/period_split_tables.py
 ```
 
+### Strictly nested incremental analysis
+
+The fixed-selection comparison holds the mechanism model's selection fixed, so its clinical model is
+the clinical part of a selection made with the mechanism candidates on offer. The nested analysis
+asks how much the mechanism features add to the extended clinical baseline as it stands.
+`scripts/run_nested.py` fits three arms per split, on the split and balanced training sample of the
+main run:
+
+| Arm | Columns | Selection |
+|---|---|---|
+| A, baseline | the extended clinical baseline (`baseline_ext`, `_no_td` or `_no_eng`) | Boruta on the clinical candidates alone. Full cohort: the main run's selection, refitted and checked against the saved AUROC and AUPRC. Index periods: refitted inside the period. |
+| B, nested | every column of arm A plus the accepted mechanism columns | prevalence filter and Boruta, with the same settings, seed and forced engagement controls, on arm A's columns plus the configuration's mechanism candidates. Arm A's columns stay in whatever Boruta decides. |
+| C, all candidates (optional) | every column of arm A plus every mechanism candidate | none |
+
+Each arm gets its own median imputation and grid search on the balanced training rows, and all three
+are scored on the same test part. Arm B contains arm A in every split, so B − A is the incremental
+value of the mechanism columns. LightGBM is fitted on the random forest's selections, as in the
+LightGBM comparison. The runs cover `mechsig_all`, the three named sets, `mechsig_all_no_td` and
+`mechsig_all_no_eng` in all six windows with both estimators, `mechsig_all` in the early and late
+index periods, SHAP for the nested random forest of `mechsig_all`, and arm C for `mechsig_all`.
+Every split is checked: selection and tuning saw only the balanced training rows and no test patient,
+arm B starts with every column of arm A, and the LightGBM rows use the random forest's patients and
+columns. Every window is checked to end by day 90.
+
+```bash
+hpc/submit_nested.sh smoke        # three splits of every job type at w0-90, into _smoke/
+hpc/submit_nested.sh all          # LSF: every job, in priority order
+python scripts/nested_tables.py   # once every job has finished
+```
+
+`scripts/nested_tables.py` fits nothing. It writes to `results/nested/perc97/` the paired B − A per
+split (median, IQR, share of positive splits, Wilcoxon signed-rank, Benjamini–Hochberg over the six
+windows per estimator, configuration and metric) in the columns of `mech_vs_matched_rf_lgbm.csv`
+(`nested_vs_baseline_rf_lgbm.csv`, and `nested_period_rf_lgbm.csv` for the index periods), the
+absolute medians of every arm, arm A's reproduction of the saved baseline, the mechanism columns
+accepted per split and in at least half of the splits, and the SHAP mechanism share and top ten
+features of the nested random forest.
+
 ### Switches
 
 All are environment variables, and the defaults are the published settings.
@@ -362,6 +403,10 @@ results/
   descriptives/                                           cohort characteristics
   figures/                                                make_thesis_figures.ipynb
   paper/                                                  make paper: values of Fig. 2, Fig. S1, Tables S2 and S16
+  nested/perc97/<window>/strict/{armA,nested,allcand}_<config>.csv   nested analysis, one row per split and arm
+  nested/perc97/period_split/<stratum>/<window>/strict/   the same inside each index period
+  nested/perc97/nested_*.csv                              scripts/nested_tables.py, both estimators
+  nested_lgbm/perc97/                                     LightGBM rows of the nested analysis (same layout)
 ```
 
 `results/` and `cohort_parquets/` must stay out of version control. The prediction files and the
@@ -429,7 +474,8 @@ pasc-mechsig/
 │   └── analysis/
 │       ├── paired.py             paired Wilcoxon + Benjamini–Hochberg for every comparison (§3.8)
 │       ├── ablation.py           fixed-selection comparison, LightGBM protocol, decomposition
-│       └── period.py             index-period sensitivity analysis
+│       ├── period.py             index-period sensitivity analysis
+│       └── nested.py             strictly nested incremental analysis
 ├── scripts/                      entry points, in the order they are run
 │   ├── build_cohort.py           (db)  cohort table
 │   ├── run_main_analysis.py      (db)  every configuration × 6 windows × 100 repeats
@@ -442,6 +488,8 @@ pasc-mechsig/
 │   ├── lgbm_sets_tables.py             individual mechanism sets with LightGBM: regression check, tables
 │   ├── run_period_split.py             fixed-selection comparison refitted inside each index period
 │   ├── period_split_tables.py          its paired statistics, cohort per period, first PASC codes per quarter
+│   ├── run_nested.py                   strictly nested incremental analysis, random forest or LightGBM
+│   ├── nested_tables.py                its paired statistics, selections and SHAP
 │   ├── run_calibration.py              calibration and predictions at w0-90
 │   ├── run_symptom_groups.py     (db)  symptom-group models
 │   ├── make_table1.py            (db)  cohort characteristics

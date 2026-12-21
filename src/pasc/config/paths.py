@@ -37,6 +37,11 @@ LGBM_SETS_RESULTS_DIR = RESULTS_DIR / "lgbm_robustness_sets"
 # The summary tables of both estimators go to the RF directory.
 PERIOD_SPLIT_RESULTS_DIR = ABLATION_RESULTS_DIR / "perc97" / "period_split"
 PERIOD_SPLIT_LGBM_RESULTS_DIR = ABLATION_LGBM_RESULTS_DIR / "perc97" / "period_split"
+# Output of scripts/run_nested.py and scripts/nested_tables.py (strictly nested incremental analysis:
+# the clinical model's own selection kept whole, mechanism columns added by a second Boruta pass).
+# The summary tables of both estimators go to the RF directory.
+NESTED_RESULTS_DIR = RESULTS_DIR / "nested"
+NESTED_LGBM_RESULTS_DIR = RESULTS_DIR / "nested_lgbm"
 # Output of scripts/run_calibration.py (thesis 4.6, Table B.11, Figure B.1)
 CALIBRATION_RESULTS_DIR = RESULTS_DIR / "calibration"
 # Output of scripts/run_symptom_groups.py (thesis 4.7, Table B.12)

@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables calibration symptom-groups descriptives paper figures all clean
+.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables nested nested-tables calibration symptom-groups descriptives paper figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -52,6 +52,22 @@ period-split-lgbm: ## LightGBM on the period strata (needs period-split), then t
 
 period-split-tables: ## period tables only: paired statistics, cohort per stratum, first PASC codes per quarter
 	$(PY) scripts/period_split_tables.py
+
+nested:           ## strictly nested incremental analysis, every run on one machine (LSF: hpc/submit_nested.sh all)
+	$(PY) scripts/run_nested.py --configs mechsig_all,mechsig_all_no_td,mechsig_all_no_eng --arms A
+	$(PY) scripts/run_nested.py --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng --arms B
+	$(PY) scripts/run_nested.py --stratum early --arms A,B
+	$(PY) scripts/run_nested.py --stratum late --arms A,B
+	$(PY) scripts/run_nested.py --arms C
+	$(PY) scripts/run_nested.py --estimator lgbm --configs mechsig_all,mechsig_all_no_td,mechsig_all_no_eng --arms A
+	$(PY) scripts/run_nested.py --estimator lgbm --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng --arms B
+	$(PY) scripts/run_nested.py --estimator lgbm --stratum early --arms A,B
+	$(PY) scripts/run_nested.py --estimator lgbm --stratum late --arms A,B
+	$(PY) scripts/run_nested.py --estimator lgbm --arms C
+	$(PY) scripts/nested_tables.py
+
+nested-tables:    ## tables of the nested analysis (fits nothing) -> results/nested/perc97/
+	$(PY) scripts/nested_tables.py
 
 calibration:      ## calibration of both primary configurations at w0-90
 	PASC_CALIB_CONFIG=baseline_ext $(PY) scripts/run_calibration.py
