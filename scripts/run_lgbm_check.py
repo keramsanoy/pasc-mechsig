@@ -28,7 +28,7 @@ PARITY
   balance     pasc.modeling.pipeline.balance_training_set(..., random_state=seed)
   selection   PINNED to the RF's features_<config>_RF.json for that iteration (default), or
               refit in-fold with PASC_LGBM_REFIT_BORUTA=1
-  impute      SimpleImputer(strategy="median") fitted on the balanced training rows
+  impute      median imputer (pasc.modeling.pipeline.fit_median_imputer) fitted on the balanced training rows
   tuning      GridSearchCV(scoring="accuracy", cv=StratifiedKFold(5, shuffle, seed), refit=True)
   metrics     roc_auc_score / average_precision_score on the untouched imbalanced test part
 
@@ -102,7 +102,6 @@ import sklearn
 import lightgbm
 from joblib import Parallel, delayed
 from lightgbm import LGBMClassifier
-from sklearn.impute import SimpleImputer
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 
@@ -112,7 +111,7 @@ from pasc.config.paths import REPO_ROOT, COHORT_DIR as _COHORT_DIR, MAIN_RESULTS
 BASE = str(REPO_ROOT)
 
 # Locked primitives: import, never redefine.
-from pasc.modeling.pipeline import balance_training_set, boruta_select, prevalence_filter  # noqa: E402
+from pasc.modeling.pipeline import balance_training_set, boruta_select, fit_median_imputer, prevalence_filter  # noqa: E402
 from pasc.features.enhanced import build_enhanced_model_configs  # noqa: E402
 
 
@@ -324,8 +323,7 @@ def fit_iteration(X, y, iteration, param_grid, feature_names, sel_idx=None, forc
     else:
         n_filtered, sel_names = n_initial, names
 
-    imputer = SimpleImputer(strategy="median")
-    X_train_imp = imputer.fit_transform(X_train_bal)
+    imputer, X_train_imp = fit_median_imputer(X_train_bal)
     X_test_imp = imputer.transform(X_test)
 
     # n_jobs=1 only; passing num_threads too would emit LightGBM's alias warning on every fit.

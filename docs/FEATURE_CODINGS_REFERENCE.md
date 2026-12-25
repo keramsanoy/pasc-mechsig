@@ -1,673 +1,360 @@
 # Feature Codings & Concept Reference
 
-Exhaustive catalog of every OMOP concept ID, LOINC code, RxNorm ingredient, SNOMED
-ancestor, `source_value` LIKE pattern, and OMOP2OBO HPO mapping used by the
-post-COVID (PASC) prediction pipeline.
+Every concept ID, LOINC code, RxNorm ingredient, SNOMED ancestor and `source_value` pattern behind the
+features. The code is authoritative.
 
-> Written during development and kept as a lookup aid for other OMOP sites. The
-> configuration names `mechsig_*_enh` below are the development names of what the
-> thesis calls `mechsig_viral`, `mechsig_immuno`, `mechsig_endo` and `mechsig_all`
-> (Table 3.2); the module code is authoritative where the two disagree.
+1. [`baseline_antony`](#1-baseline_antony): reproduction of Antony et al. (families A–E)
+2. [`baseline_ext`](#2-baseline_ext): routine extension
+3. [Mechanism features](#3-mechanism-features) (generated from the code by
+   `python scripts/make_feature_catalog.py --docs`)
+4. [Symptom mapping with OMOP2OBO](#4-symptom-mapping-with-omop2obo)
+5. [Rules and concept resolution](#5-rules-and-concept-resolution)
 
-The document is organized **hierarchically** by model config:
+`scripts/check_concepts.py` compares every concept with the CDM vocabulary before an extraction. The official
+names it expects are in [expected_concepts.csv](../src/pasc/config/expected_concepts.csv).
 
-1. [`baseline_antony`](#1-baseline_antony) — Antony replication features (Families A–E)
-2. [`baseline_ext`](#2-baseline_ext) — Antony + extended baseline (demographics, severity, vaccination …)
-3. [`mechsig_viral_enh`](#3-mechsig_viral_enh) — v1 + v2 viral persistence indicators
-4. [`mechsig_immuno_enh`](#4-mechsig_immuno_enh) — v1 + v2 immuno-inflammatory indicators
-5. [`mechsig_endo_enh`](#5-mechsig_endo_enh) — v1 + v2 endothelial dysfunction indicators
-6. [`mechsig_all_enh`](#6-mechsig_all_enh) — everything above + quantitative labs, CBC indices, composites, temporal-divergence features
-7. [OMOP2OBO / HPO symptom mapping](#7-omop2obo--hpo-symptom-mapping)
-8. [Query-kind glossary](#8-indicator-kind--concept-source-glossary)
+**Descendants of a diagnosis** include concepts that the vocabulary has retired but the records still use. They take
+the place of their official replacement or of the concept given in
+[retired_conditions.csv](../src/pasc/config/retired_conditions.csv); see
+[retired.py](../src/pasc/features/retired.py).
 
-Every feature entry lists:
-
-| Column | Meaning |
-|---|---|
-| Feature | Column name produced in the feature matrix |
-| Source | OMOP CDM table (`condition_occurrence`, `measurement`, `observation`, `drug_exposure`, `procedure_occurrence`, `visit_occurrence`) |
-| Concept resolution | How concept IDs are obtained (`DIRECT_IDS`, `LOINC_CODES`, `DESCENDANTS` via `concept_ancestor`, `NAME_PATTERN`, `MIXED`) |
-| Codes / IDs | The actual concept IDs / LOINC codes / RxNorm ingredient names |
-| `source_value` LIKE | Fallback case-insensitive pattern applied to `*_source_value` |
-| Threshold / logic | Episode gaps, min counts, numeric cut-offs, etc. |
-
-Source files: [antony_features.py](../antony_features.py), [combined_features.py](../combined_features.py), [indicator_definitions.py](../indicator_definitions.py), [enhanced_mech_signals.py](../enhanced_mech_signals.py), [mech_signals_common.py](../mech_signals_common.py), [omop2obo_mapping.py](../omop2obo_mapping.py).
+**Windows.** Clinical features of the acute phase use the feature window. For inpatients discharged later it
+runs to the discharge date, but never beyond day 90 after the index date (`FEATURE_MAX_DAY` in
+[window.py](../src/pasc/config/window.py)). Mechanism features always end with the feature window.
 
 ---
 
 ## 1. `baseline_antony`
 
-Antony et al. 2023 replication. Built in [antony_features.py](../antony_features.py) via `build_antony_feature_matrix()`. Five families:
+Built in [antony.py](../src/pasc/features/antony.py).
 
-### 1A. Comorbidities — Family A
+### 1A. Comorbidities
 
-- **Source:** `CDMPHI.condition_occurrence`
-- **Window:** on or before `covid_index_date`
-- **Resolution:** `DESCENDANTS` via `concept_ancestor` (ancestor concept IDs)
+`condition_occurrence` on or before the index date, with all descendants of these ancestors:
 
-| Feature | Ancestor concept_id | SNOMED meaning |
-|---|---|---|
-| f_comor_mi | 4329847 | Myocardial infarction |
-| f_comor_chf | 316139 | Heart failure |
-| f_comor_pvd | 321052 | Peripheral vascular disease |
-| f_comor_cerebrovascular | 381591 | Cerebrovascular disease |
-| f_comor_dementia | 4182210 | Dementia |
-| f_comor_chronic_pulm | 4063381 | Chronic lower respiratory disease |
-| f_comor_rheumatic | 257628 | Rheumatic disease |
-| f_comor_peptic_ulcer | 4247120 | Peptic ulcer disease |
-| f_comor_liver_mild | 4212540 | Chronic liver disease |
-| f_comor_diabetes_complicated | 443767 | Diabetes w/ complication |
-| f_comor_diabetes_uncomplicated | 201820 | Diabetes mellitus (broad, minus 443767) |
-| f_comor_hemiplegia | 374022 | Hemiplegia / paraplegia |
-| f_comor_renal | 198124 | Chronic kidney disease |
-| f_comor_cancer | 443392 | Malignant neoplasm |
-| f_comor_hiv | 439727 | HIV / AIDS |
-| f_comor_cardiovascular | 134057 | CDC severe-COVID CV disorder |
-| f_comor_cad | 4185932 | Ischemic heart disease (was: 321318 Angina pectoris) |
-| f_comor_obesity | 433736 | Obesity |
-| f_comor_depression | 440383 | Depressive disorder |
-| f_comor_anxiety | 442077 | Anxiety disorder |
-| f_comor_autoimmune | 434621 | Autoimmune disease |
-| f_comor_hypertension | 316866 | Hypertensive disorder |
-
-SQL shape (see [antony_features.py](../antony_features.py)):
-
-```sql
-SELECT c.person_id,
-       MAX(CASE WHEN ca.ancestor_concept_id = <ID> THEN 1 ELSE 0 END) AS <feature>
-FROM "#antony_cohort" c
-LEFT JOIN condition_occurrence co ON co.person_id = c.person_id
-     AND co.condition_start_date <= c.covid_index_date
-LEFT JOIN concept_ancestor ca ON ca.descendant_concept_id = co.condition_concept_id
-GROUP BY c.person_id;
-```
-
-### 1B. Acute Symptoms — Family B
-
-- **Source:** `condition_occurrence`
-- **Window:** `acute_start … acute_end`
-- **Resolution:** `DESCENDANTS` (SNOMED ancestor) *or* HPO mapping (see [§7](#7-omop2obo--hpo-symptom-mapping) when `use_hpo_symptoms=True`)
-
-Core 14 Antony symptoms:
-
-| Feature | SNOMED ancestor | HPO curie |
-|---|---|---|
-| f_sym_fever | 437663 | HP:0001945 |
-| f_sym_cough | 254761 | HP:0012735 |
-| f_sym_fatigue | 4223659 | HP:0012378 |
-| f_sym_dyspnea | 312437 | HP:0002094 |
-| f_sym_myalgia | 442752 | HP:0003326 |
-| f_sym_headache | 378253 | HP:0002315 |
-| f_sym_anosmia | 4185711 | HP:0000458 |
-| f_sym_ageusia | 4289517 | HP:0000224 |
-| f_sym_diarrhea | 196523 | HP:0002014 |
-| f_sym_nausea | 31967 | HP:0002018 |
-| f_sym_sore_throat | 4147326 | HP:0033050 |
-| f_sym_chest_pain | 77670 | HP:0100749 |
-| f_sym_arthralgia | 77074 | HP:0002829 |
-| f_sym_vomiting | 441408 | HP:0002013 |
-
-Extra symptoms (`strict_antony=False`):
-
-| Feature | SNOMED ancestor | HPO curie |
-|---|---|---|
-| f_sym_abdominal_pain | 200219 | HP:0002027 |
-| f_sym_dizziness | 4223938 | HP:0002321 |
-| f_sym_malaise | 4272240 | HP:0033834 |
-| f_sym_rhinorrhea | 4276172 | HP:0031417 |
-| f_sym_congestion | 4195085 | HP:0001742 |
-
-### 1C. Acute Drugs — Family C
-
-- **Source:** `drug_exposure` pivoted to RxNorm ingredients via `concept_ancestor`
-- **Window:** `acute_start … acute_end`
-- **Prevalence gate:** drop ingredient columns with <1% cohort prevalence
-- **Column naming:** `f_drug_<sanitized_ingredient_name>`
-
-Ingredient resolution:
-
-```sql
-SELECT DISTINCT ca.ancestor_concept_id AS ingredient_concept_id
-FROM concept_ancestor ca
-JOIN concept con ON con.concept_id = ca.ancestor_concept_id
-WHERE con.concept_class_id = 'Ingredient'
-  AND con.vocabulary_id  = 'RxNorm'
-  AND ca.descendant_concept_id IN (<drug_concept_ids_in_window>);
-```
-
-Composite: `f_drug_corticosteroid_any` = OR of ingredients in
-`{prednisone, dexamethasone, methylprednisolone, hydrocortisone, prednisolone, betamethasone, triamcinolone}`.
-
-COVID-regimen corticosteroids (inpatient only, direct ingredient ancestors):
-`1518254` prednisone, `1518978` dexamethasone, `1506270` methylprednisolone,
-`1507705` hydrocortisone, `1550557` prednisolone, `920458` betamethasone,
-`903963` triamcinolone.
-
-### 1D. Demographics — Family D
-
-- `f_age` — `DAYS_BETWEEN(index, birth)/365.25`
-- `f_sex_female` — `gender_concept_id = 8532`
-- `f_sex_male`   — `gender_concept_id = 8507`
-- `f_sex_unknown` — otherwise
-
-### 1E. Treatment — Family E (inpatient subset)
-
-| Feature | Source | Codes | Resolution |
-|---|---|---|---|
-| f_tx_los_days | `visit_occurrence` | inpatient visit types `(9201, 262)` | `DAYS_BETWEEN(end, start)` |
-| f_tx_imv | `procedure_occurrence` | ancestor `4230167` | `DESCENDANTS` |
-| f_tx_imv_alt | `observation` | `3004921` (vent-mode) | `DIRECT_IDS` |
-| f_tx_ecmo | `procedure_occurrence` | ancestor `4052536` | `DESCENDANTS` |
-| f_tx_remdesivir | `drug_exposure` | ancestor `37499271` | `DESCENDANTS` |
-
-WHO severity one-hot (derived, not a new DB query):
-
-| Feature | Logic |
+| Feature | Ancestors |
 |---|---|
-| f_tx_severity_who_severe_icu_vent | inpatient AND (IMV OR vent-mode observation) |
-| f_tx_severity_who_moderate_hosp | inpatient, no IMV |
-| f_tx_severity_who_mild_ed | outpatient AND ED visit in acute window (ED visit types `9203, 262`) |
-| f_tx_severity_who_mild_no_ed | outpatient, no ED visit |
+| f_comor_mi | 4329847 Myocardial infarction |
+| f_comor_chf | 316139 Heart failure |
+| f_comor_pvd | 321052 Peripheral vascular disease, 442774 Intermittent claudication, without the descendants of 4186213 Jaw claudication and 4316222 Venous intermittent claudication |
+| f_comor_cerebrovascular | 381591 Cerebrovascular disease, 443454 Cerebral infarction, 376713 Cerebral hemorrhage, without the descendants of 42872427 Cerebral hemorrhage due to trauma and 4174299 Perinatal intracranial hemorrhage |
+| f_comor_dementia | 4182210 Dementia |
+| f_comor_chronic_pulm | 255573 Chronic obstructive lung disease, 317009 Asthma, 256449 Bronchiectasis, 4119786 Interstitial lung disease, 4197819 Fibrosis of lung, 255841 Chronic bronchitis |
+| f_comor_rheumatic | the 16 ancestors in `RHEUMATIC_ANCESTOR_IDS`, shared with the indicator `NEW_RHEUM_DX` |
+| f_comor_peptic_ulcer | 4027663 Peptic ulcer |
+| f_comor_liver_mild | 4212540 Chronic liver disease |
+| f_comor_diabetes_complicated | 442793 Complication due to diabetes mellitus |
+| f_comor_diabetes_uncomplicated | 201820 Diabetes mellitus, without the descendants of 442793 |
+| f_comor_hemiplegia | 374022 Hemiplegia, 192606 Paraplegia, 4065756 Hemiparesis, 44782781 Hemiplegia and/or hemiparesis following stroke, 374914 Tetraplegia |
+| f_comor_renal | 46271022 Chronic kidney disease |
+| f_comor_cancer | 443392 Malignant neoplasm |
+| f_comor_hiv | 439727 HIV |
+| f_comor_cardiovascular | 134057 Disorder of cardiovascular system |
+| f_comor_cad | 4185932 Ischemic heart disease, 317576 Coronary arteriosclerosis |
+| f_comor_obesity | 433736 Obesity, 4215968 Obese |
+| f_comor_depression | 440383 Depressive disorder, 3656234 Depressive episode |
+| f_comor_anxiety | 442077 Anxiety disorder |
+| f_comor_autoimmune | 434621 Autoimmune disease |
+| f_comor_hypertension | 316866 Hypertensive disorder, 442604 Hypertensive heart disease, 201313 Hypertensive renal disease |
+
+### 1B. Acute symptoms
+
+`condition_occurrence` in the acute window. The columns `f_sym_hpo_*` use the
+[OMOP2OBO mapping](#4-symptom-mapping-with-omop2obo) to the HPO term, except for the symptoms whose mapping does
+not fit; those use SNOMED descendants (`SYMPTOM_SNOMED_OVERRIDES`):
+
+| Symptom | Definition |
+|---|---|
+| fever, cough, fatigue, headache, anosmia, diarrhea, chest pain, arthralgia, abdominal pain, dizziness, rhinorrhea, congestion | concepts mapped to HP:0001945, HP:0012735, HP:0012378, HP:0002315, HP:0000458, HP:0002014, HP:0100749, HP:0002829, HP:0002027, HP:0002321, HP:0031417, HP:0001742 |
+| myalgia | concepts mapped to HP:0003326, without those named "claudication" |
+| dyspnea | descendants of 312437 Dyspnea |
+| nausea | descendants of 31967 Nausea |
+| vomiting | descendants of 441408 Vomiting, without 26727 Hematemesis |
+| ageusia | descendants of 4289517 Loss of taste |
+| malaise | descendants of 4272240 Malaise |
+| sore throat | descendants of 259153 Pain in throat and 4147326 Sore throat symptom |
+
+### 1C. Acute drugs
+
+`drug_exposure` in the acute window, mapped to RxNorm ingredients. Ingredients recorded in at least 1 % of the
+whole cohort become columns `f_drug_<ingredient>`; this threshold is applied before the train-test split and does
+not use the outcome. `f_drug_corticosteroid_any` is the union of prednisone, dexamethasone, methylprednisolone,
+hydrocortisone, prednisolone, betamethasone and triamcinolone.
+
+### 1D. Demographics
+
+`f_age` at the index date, `f_sex_female` (8532), `f_sex_male` (8507), `f_sex_unknown`. Race and ethnicity are used
+for the cohort description only.
+
+### 1E. Inpatient treatment
+
+| Feature | Definition |
+|---|---|
+| f_tx_los | days from the index date to discharge, at most 90 |
+| f_tx_imv | procedure below 4230167, procedure 2106469 (CPT code of emergency endotracheal intubation, a non-standard concept) or ventilation mode observation 3004921 |
+| f_tx_ecmo | procedure below 4052536, or a procedure whose name starts with "extracorporeal membrane oxygenation" |
+| f_tx_remdesivir | drug below 37499271 |
 
 ---
 
 ## 2. `baseline_ext`
 
-`baseline_antony` **plus** the extended features below. Built by
-`build_combined_feature_matrix(..., include_extended=True)` in
-[combined_features.py](../combined_features.py).
+Built in [extended.py](../src/pasc/features/extended.py), added to `baseline_antony`.
 
-### 2A. Vitals / BMI / lifestyle (pre-index, last value)
+### 2A. Body measures and lifestyle, on or before the index date
 
-| Feature | Source | Concept IDs / LIKE | Notes |
-|---|---|---|---|
-| f_ext_bmi_last | `measurement` | `3038553` | last numeric value ≤ index |
-| f_ext_sbp_last | `measurement` | `3004249` | last numeric SBP |
-| f_ext_dbp_last | `measurement` | `3012888` | last numeric DBP |
-| f_ext_smoking_any | `observation` | `1585856` or `observation_source_value LIKE '%smok%'` / `'%tobacco%'` | binary |
-| f_ext_alcohol_any | `observation` | `1586197` or `LIKE '%alcohol%'` | binary |
+| Feature | Definition |
+|---|---|
+| f_ext_bmi_last, f_ext_sbp_last, f_ext_dbp_last | last numeric value of 3038553, 3004249, 3012888 |
+| f_ext_smoking_any | current smoking: the most recent informative answer to 761009 (smoking assessment), else 4062492 (tobacco usage screening), is one of `SMOKING_CURRENT_ANSWERS` |
+| f_ext_alcohol_any | current alcohol use: the most recent informative answer to 37016963 (assessment of alcohol use) is 45766930 |
+
+Former use, never, and no recorded status are 0. "Not asked", "unknown" and "smoker, current status unknown" are
+not informative and are skipped.
 
 ### 2B. Acute severity
 
-| Feature | Source | Codes / LIKE | Notes |
-|---|---|---|---|
-| f_ext_hosp_acute | `visit_occurrence` | inpatient types `(9201, 262)` | any inpatient overlap with acute window |
-| f_ext_los_max | `visit_occurrence` | — | max LOS across acute admissions |
-| f_ext_n_admissions | `visit_occurrence` | — | count of inpatient visits in window |
-| f_ext_icu_obs | `observation` | `1259883` or `LIKE '%icu%'` | |
-| f_ext_icu_care_site | `measurement` | `706367` | |
-| f_ext_icu_site_kw | `care_site.care_site_name` | `LIKE '%icu%' / '%intensive%' / '%critical care%' / '%micu%' / '%sicu%' / '%ccu%'` | |
-| f_ext_icu_any | derived | OR of the three above | |
-| f_ext_spo2_any | `measurement` | `3013502` | |
-| f_ext_spo2_min | `measurement` | `3013502` | min numeric value |
-| f_ext_vent_any | `observation` | `3004921` | |
+Inpatient visits (9201, 262) are cut at day 90 after the index date.
 
-### 2C. Variant-wave assignment (pure pandas on `covid_index_date`)
-
-| Feature | Window |
+| Feature | Definition |
 |---|---|
-| f_ext_wave_ancestral_1 | 2020-02-09 … 2020-08-30 |
-| f_ext_wave_iota_alpha_2 | 2020-08-31 … 2021-06-20 |
-| f_ext_wave_delta_3 | 2021-06-21 … 2021-10-31 |
-| f_ext_wave_delta_omicron_4 | 2021-11-01 … 2022-03-06 |
-| f_ext_wave_omicron_ba2_ba5_5 | 2022-03-07 … 2022-07-18 |
-| f_ext_wave_unclassified | otherwise |
+| f_ext_hosp_acute, f_ext_n_admissions, f_ext_los_max | inpatient visits that overlap the acute window: any, number, longest stay |
+| f_ext_icu_obs | observation 1259883, or a source value with an intensive care word |
+| f_ext_icu_care_site | measurement 706367 |
+| f_ext_icu_site_kw | care site of such a visit with an intensive care word |
+| f_ext_icu_any | any of the three |
+| f_ext_spo2_any, f_ext_spo2_min | oxygen saturation 3013502: any, lowest value |
+| f_ext_vent_any | ventilation mode observation 3004921 |
 
-### 2D. Vaccination (pre-index `drug_exposure`)
+Intensive care words, matched as whole words: icu, micu, sicu, picu, cicu, ccu, intensive, critical care.
 
-Concept ID sets:
+### 2C. Variant waves
 
-- **Any COVID vaccine:** `724907, 724906, 702866, 702678, 724904, 702676, 724905, 702664, 702672, 702679, 702677, 702666, 905420`
-- **mRNA:** `724907, 724906, 702678, 702676, 702677, 905420`
-- **Vector:** `702866, 724905`
-
-Fallback LIKE on `drug_source_value`:
-`'%pfizer%' / '%biontech%' / '%comirnaty%' / '%moderna%' / '%spikevax%' / '%janssen%' / '%johnson%' / '%astrazeneca%' / '%vaxzevria%'`.
-
-| Feature | Meaning |
+| Feature | Index date |
 |---|---|
-| f_ext_vax_any | any pre-index vaccination |
-| f_ext_vax_dose_count | numeric dose count |
-| f_ext_vax_boosted | dose_count ≥ 3 |
-| f_ext_vax_mrna_any | any mRNA |
-| f_ext_vax_vector_any | any vector |
+| f_ext_wave_ancestral_1 | 2020-02-09 to 2020-08-30 |
+| f_ext_wave_iota_alpha_2 | 2020-08-31 to 2021-06-20 |
+| f_ext_wave_delta_3 | 2021-06-21 to 2021-10-31 |
+| f_ext_wave_delta_omicron_4 | 2021-11-01 to 2022-03-06 |
+| f_ext_wave_omicron_ba2_ba5_5 | 2022-03-07 to 2022-07-18 |
 
-### 2E. Additional acute symptoms (ancestor-based on `condition_occurrence`)
+Other index dates have 0 in all five. `f_ext_index_year_month` is extracted but withheld from every model
+(`PASC_DROP_INDEX_CALENDAR`).
 
-| Feature | Ancestor IDs |
-|---|---|
-| f_ext_sym_palpitations | `315078, 77670` |
-| f_ext_sym_neurocog | `46271045, 4107230, 443432` |
-| f_ext_sym_insomnia | `436962, 435524` |
-| f_ext_sym_tachycardia | `444070` |
+### 2D. COVID-19 vaccination before the index date
 
-### 2F. Chronic viral hepatitis (pre-index comorbidities)
+A drug record on or after 14 December 2020 counts if its concept is in `COVID_VAX_ANY_CVX`, or if its source name
+contains "covid" and one of: pfizer, biontech, comirnaty, moderna, spikevax (mRNA), janssen, johnson, astrazeneca,
+vaxzevria (vector), vaccin, vacc, novavax. Features: `f_ext_vax_any`, `f_ext_vax_dose_count` (distinct dates),
+`f_ext_vax_boosted` (three or more), `f_ext_vax_mrna_any`, `f_ext_vax_vector_any`.
 
-| Feature | Ancestor ID |
-|---|---|
-| f_ext_hepatitis_b | `4281232` |
-| f_ext_hepatitis_c | `197494` |
+### 2E. Additional acute symptoms
 
-### 2G. SARS-CoV-2 serology (pre-index + acute)
+`condition_occurrence` in the acute window, with all descendants:
 
-LOINC panels (resolved to concept IDs via `vocabulary_id='LOINC'`):
-
-```python
-SARS_COV2_AB_LOINCS   = ["94661-6", "94563-4", "94769-7", "94505-5", "94762-2", "94564-2"]
-SARS_COV2_N_AB_LOINCS = ["94720-0", "94504-8", "94761-4", "94506-3", "96118-2"]
-SARS_COV2_S_AB_LOINCS = ["94509-7", "94551-9", "96831-0", "94507-1", "94505-5"]
-```
-
-Positivity via `value_as_concept_id`:
-- Positive: `45884084`
-- Negative: `45877985`
-
-| Feature | Meaning |
-|---|---|
-| f_ext_sars_cov2_ab_ever_positive | ≥1 positive result |
-| f_ext_sars_cov2_ab_ever_negative | ≥1 negative result |
-| f_ext_sars_cov2_ab_wave_at_first_positive | wave (1–6) of first positive |
-| f_ext_sars_cov2_ab_n_tests | count of serology tests |
-
-### 2H. Engagement controls (always forced past prevalence + Boruta)
-
-Counts of encounters / distinct problem list entries / distinct medications in
-the 1y pre-index window (e.g. `f_eng_n_encounters_pre_index_1y`). Used to
-control ascertainment bias.
-
----
-
-## 3. `mechsig_viral_enh`
-
-`baseline_ext` **plus** both v1 (`VIRAL_INDICATOR_LIST`) and v2
-(`ENH_VIRAL_INDICATOR_LIST`) viral indicators. Each row is an `IndicatorSpec`
-consumed by `_extract_indicator()` in
-[mech_signals_common.py](../mech_signals_common.py) — see [§8](#8-indicator-kind--concept-source-glossary)
-for kind semantics.
-
-### 3A. v1 Viral (`indicator_definitions.py` → `VIRAL_INDICATOR_LIST`)
-
-| Indicator | Kind | Source | Codes | `source_value` LIKE | Thresholds |
-|---|---|---|---|---|---|
-| REPEATED_POS_SARS_COV2_TEST | MEAS_REPEAT_AT_LEAST_N | measurement | same PCR concepts | — | `value_as_concept_id IN (45884084, 45877985)`; count ≥ 2 |
-| PERSISTENT_POS_SARS_COV2_STRICT | MEAS_PERSISTENT_POSITIVITY | measurement | DIRECT `(706169, 586526, 706170, 706163, 723476)` + LOINC `94500-6, 94309-2, 94759-8, 94660-8, 94306-8, 94531-1, 94534-5, 94565-9, 94308-4, 94558-4, 95406-5, 94640-0, 94769-7` | value text fallback (`positive/detected/negative/not detected`) when concept value missing | index positive as anchor + ≥1 in-window positive at day ≥21 + no intervening negative |
-| PERSISTENT_POS_SARS_COV2_ANY | MEAS_PERSISTENT_POSITIVITY | measurement | same expanded SARS-CoV-2 concept set as strict variant | same value text fallback | ≥2 positives, no intervening negative (no day anchor) |
-| REPEATED_COVID_DX | COND_EPISODES_GAP | condition | DIRECT `(37311061,)` | — | gap=30 d, min=2 |
-| EBV_PCR_ANY_VALUE | MEAS_ANY_RECORDED | measurement | LOINC `32585-2, 43730-1, 47982-4, 100677-4, 100678-2` + DIRECT `(3014258, 3050637, 3037329, 3043849)` | `%ebv%, %epstein%barr%` | `require_any_value` |
-| CMV_PCR_ANY_VALUE | MEAS_ANY_RECORDED | measurement | DESCENDANTS of `37172169` | — | `require_any_value` |
-| CMV_DX | COND_ANY_RECORDED | condition | DIRECT `(440032,)` | — | — |
-| HHV6_PCR_ANY_VALUE | MEAS_ANY_RECORDED | measurement | DIRECT `(3031625, 3049401, 3052811, 1761324, 3029493, 3965815)` | `%hhv%6%, %hhv-6%, %human herpesvirus 6%` | — |
-| REMDESIVIR | DRUG_ANY_RECORDED | drug | DESCENDANTS `(37499271,)` | — | — |
-| NIRMATRELVIR | DRUG_ANY_RECORDED | drug | DESCENDANTS `(702530,)` | — | — |
-| RITONAVIR | DRUG_ANY_RECORDED | drug | DESCENDANTS `(1748921,)` | — | — |
-| OTHER_COVID_DAAS | DRUG_ANY_RECORDED | drug | DESCENDANTS `(21603127,)` | — | — |
-| ANY_COVID_ANTIVIRAL | DRUG_ANY_RECORDED | drug | DESCENDANTS `(37499271, 702530, 1748921, 21603127)` | — | — |
-| REPEATED_COVID_ANTIVIRAL | DRUG_EPISODES_GAP | drug | same antivirals | — | gap=14 d, min=2 |
-
-### 3C. Viral persistence changes applied (current)
-
-- `ANY_POS_SARS_COV2_TEST` is now positive-only (`45884084`) where used; no longer conflated with negative-result rows.
-- Two new persistence indicators are active in v1:
-   - `PERSISTENT_POS_SARS_COV2_STRICT` (index-anchored, post-acute day gate, no negative between positives)
-   - `PERSISTENT_POS_SARS_COV2_ANY` (same no-intervening-negative logic, no day anchor)
-- Persistent positivity now uses an expanded SARS-CoV-2 concept set (direct OMOP test IDs + added LOINC PCR/antigen panels and gene-target assays).
-- Persistent positivity handler includes `value_source_value` text fallback (detected/positive/negative/not detected) when `value_as_concept_id` is null.
-- v1 viral list was cluster-purified:
-   - moved to immuno: `INFLUENZA_A_DX`, `INFLUENZA_B_DX`, `RSV_DX`, `HEPATITIS_E_DX`, `RECURRENT_RESPIRATORY_INFECTION`
-   - moved to baseline ext (comorbidity confounders): `HEPATITIS_B_DX`, `HEPATITIS_C_DX`
-   - dropped as workup-intensity proxies: `BRONCHOSCOPY`, `GI_BIOPSY`, `LIVER_BIOPSY`
-   - decomposed into v2 subtype indicators: `SARS_COV2_ANTIBODY`, `EBV_ANTIBODY`
-
-### 3B. v2 Enhanced Viral (`ENH_VIRAL_INDICATOR_LIST`)
-
-| Indicator | Kind | Source | Codes | `source_value` LIKE |
-|---|---|---|---|---|
-| LATE_POS_SARS_COV2 | MEAS_ANY_RECORDED | measurement | DIRECT `(706169, 586526, 706170, 706163, 723476)` + `value_as_concept_id IN (45884084)` | — |
-| SARS_COV2_NUCLEOCAPSID_IGG | MEAS_ANY_RECORDED | measurement | DIRECT `(723478, 40771922)` | `%nucleocapsid%igg%, %sars%cov%nucleocapsid%, %covid%nucleocapsid%` |
-| SARS_COV2_SPIKE_IGG | MEAS_ANY_RECORDED | measurement | DIRECT `(40763481, 4132298, 4196936, 4211116)` | `%spike%igg%, %sars%cov%igg%, %covid%igg%, %sars%igg%` |
-| SARS_COV2_IGM | MEAS_ANY_RECORDED | measurement | NAME_PATTERN `%SARS%COV%2%IGM%` (Measurement domain) | `%sars%cov%igm%, %covid%igm%` |
-| EBV_PCR_ANY | MEAS_ANY_RECORDED | measurement | LOINC `32585-2` | — |
-| EBV_EARLY_ANTIGEN | MEAS_ANY_RECORDED | measurement | LOINC `24007-2, 30339-6` | `%ebv%early antigen%, %ebv%ea%igg%, %ebv%ea-d%` |
-| EBV_VCA_IGM | MEAS_ANY_RECORDED | measurement | LOINC `7885-7` | `%ebv%vca%igm%, %ebv%capsid%igm%` |
-| CMV_PCR_ANY | MEAS_ANY_RECORDED | measurement | DESCENDANTS of `37172169` | — |
-| GI_DX_ANY | COND_ANY_RECORDED | condition | DESCENDANTS `(196523, 200219, 27674)` | — |
-| RESP_DX_ANY | COND_ANY_RECORDED | condition | DESCENDANTS `(254761, 312437)` | — |
-
-Removed (0% prevalence in Mount Sinai OMOP): `SARS_COV2_NEUTRALIZING`.
-
-### 3D. Defined but inactive (not in active viral lists)
-
-From `ViralIndicator` (defined in code, not currently included in `VIRAL_INDICATOR_LIST`):
-
-- `ANY_SARS_COV2_TEST`
-- `ANY_POS_SARS_COV2_TEST`
-- `EBV_ANTIBODY`
-- `INFLUENZA_A_DX`
-- `INFLUENZA_B_DX`
-- `HEPATITIS_B_DX`
-- `HEPATITIS_C_DX`
-- `HEPATITIS_E_DX`
-- `RSV_DX`
-- `BRONCHOSCOPY`
-- `GI_BIOPSY`
-- `LIVER_BIOPSY`
-- `SARS_COV2_ANTIBODY`
-- `RECURRENT_RESPIRATORY_INFECTION`
-
-From `EnhViralIndicator`: none inactive (`ENH_VIRAL_INDICATOR_LIST = list(EnhViralIndicator)`).
-
----
-
-## 4. `mechsig_immuno_enh`
-
-`baseline_ext` **plus** v1 (`IMMUNO_INDICATOR_LIST`) + v2
-(`ENH_IMMUNO_INDICATOR_LIST`). When part of `mechsig_all_enh` the numeric
-lab / CBC / composite features routed to *immuno* (see [§6](#6-mechsig_all_enh)) are also added.
-
-### 4A. v1 Immuno
-
-| Indicator | Kind | Source | Codes | `source_value` LIKE | Thresholds |
-|---|---|---|---|---|---|
-| ANY_IL6 | MEAS_OR_OBS_ANY | measurement + observation | LOINC `26881-3` + DIRECT `(4332015, 42529420)` + obs `(4150054,)` | — | any value |
-| ANY_TNFA | MEAS_OR_OBS_ANY | measurement + observation | NAME_PATTERN `%TNF%ALPHA%, %TUMOR NECROSIS FACTOR%` + DIRECT `(4225604,)` + obs `(4216487,)` | — | any |
-| ANY_IL12 | MEAS_ANY_RECORDED | measurement | DESCENDANTS `(37046229,)` | — | any |
-| ANY_LYMPH_ABS | MEAS_ANY_RECORDED | measurement | LOINC `731-0` + DIRECT `(37208689,)` + DESCENDANTS `(4254663,)` | — | any numeric |
-| ANY_NEUT_ABS | MEAS_ANY_RECORDED | measurement | LOINC `751-8` + DIRECT `(4148615,)` | — | any numeric |
-| NLR_COMPUTABLE | MEAS_PAIRED_SAME_DATE_NUMERIC | measurement | left = LOINC `731-0, 26474-7`; right = LOINC `751-8, 26499-4` | — | same-date numeric pair |
-| PERSISTENT_CRP | MEAS_ELEV_EPISODES_GAP | measurement | LOINC `1988-5, 30522-7` + DIRECT `(4208414,)` | — | gap=30 d, min=2 |
-| NEUTROPHIL_ANTIBODY_OBS | OBS_ANY_RECORDED | observation | — | `%neutrophil%antibod%` | — |
-| IMMUNOMOD_DRUGS | DRUG_INGREDIENT_DESC | drug | RxNorm ingredients: `prednisone, prednisolone, methylprednisolone, dexamethasone, hydrocortisone, methotrexate, azathioprine, mycophenolate mofetil, leflunomide, sulfasalazine, hydroxychloroquine, adalimumab, infliximab, etanercept, rituximab, tocilizumab, abatacept, ustekinumab, tofacitinib, baricitinib, upadacitinib` | paired brand-name LIKE patterns | — |
-| PNEUMONIA_DX | COND_ANY_RECORDED | condition | DIRECT `(255848,)` | — | — |
-| LYME_DISEASE_DX | COND_ANY_RECORDED | condition | DIRECT `(440638,)` | — | — |
-| OPPORTUNISTIC_INFECTION | COND_ANY_RECORDED | condition | DESCENDANTS `(433701, 437663, 4140111, 432584, 440704)` | — | — |
-| INFLUENZA_A_DX | COND_ANY_RECORDED | condition | DIRECT `(40483537,)` | — | — |
-| INFLUENZA_B_DX | COND_ANY_RECORDED | condition | DIRECT `(4266367,)` | — | — |
-| RSV_DX | COND_ANY_RECORDED | condition | DIRECT `(437222,)` | — | — |
-| HEPATITIS_E_DX | COND_ANY_RECORDED | condition | DIRECT `(45769824,)` | — | — |
-| RECURRENT_RESPIRATORY_INFECTION | COND_EPISODES_GAP | condition | DESCENDANTS `(4103703, 255848, 260139, 258780)` | — | gap=30 d, min=2 |
-
-### 4B. v2 Enhanced Immuno (`ENH_IMMUNO_INDICATOR_LIST`)
-
-| Indicator | Kind | Source | Codes | `source_value` LIKE |
-|---|---|---|---|---|
-| COMPLEMENT_C3_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `4485-9` | `%complement c3%, %complement 3%` |
-| COMPLEMENT_C4_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `4498-2` | `%complement c4%, %complement 4%` |
-| COMPLEMENT_CH50_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `4532-8` + NAME_PATTERN `%COMPLEMENT%CH50%, %COMPLEMENT%AH50%, %COMPLEMENT%TOTAL%HEMOLYTIC%` | `%ch50%, %ah50%, %total hemolytic complement%` |
-| ANA_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `8061-4` | `%antinuclear%antibod%, %ana %screen%, %ana %titer%` |
-| RF_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `11572-5` | `%rheumatoid factor%` |
-| ANTI_CCP_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `53027-9` + NAME_PATTERN `%ANTI%CCP%, %CYCLIC CITRULLINATED PEPTIDE%` | `%anti%ccp%, %cyclic citrullinated%` |
-| ANTIPHOSPHOLIPID_ORDERED | MEAS_ANY_RECORDED | measurement | NAME_PATTERN `%ANTIPHOSPHOLIPID%, %ANTICARDIOLIPIN%, %BETA-2 GLYCOPROTEIN%, %B2 GLYCOPROTEIN%, %LUPUS ANTICOAGULANT%` | same patterns lowercased |
-| NEW_RHEUM_DX | COND_ANY_RECORDED | condition | DESCENDANTS `(257628, 80809, 134442, 4058824, 81893)` (RA, SLE, dermatomyositis, Sjögren, vasculitis) | — |
-| JAK_INHIBITOR | DRUG_INGREDIENT_DESC | drug | RxNorm ingredients: `tofacitinib, baricitinib, ruxolitinib, upadacitinib` | `%tofacitinib%, %xeljanz%, %baricitinib%, %olumiant%, %ruxolitinib%` |
-| DMARD_INITIATION | DRUG_INGREDIENT_DESC | drug | `methotrexate, hydroxychloroquine, sulfasalazine, leflunomide, azathioprine, mycophenolate` | per-drug brand-name LIKE |
-| IVIG_EXPOSURE | DRUG_INGREDIENT_DESC | drug | `immune globulin` | `%ivig%, %gamunex%, %gammagard%, %privigen%, %octagam%, %immune globulin%intravenous%` |
-| ANY_IL1B | MEAS_ANY_RECORDED | measurement | LOINC `47032-8` + NAME_PATTERN `%INTERLEUKIN%1%BETA%` | `%il-1%beta%, %il1b%, %interleukin 1b%` |
-| CD4_COUNT | MEAS_ANY_RECORDED | measurement | LOINC `24467-3` + DIRECT `(37396514,)` | `%cd4%count%, %cd4%abs%, %t-helper%` |
-| DSDNA_ANTIBODY | MEAS_ANY_RECORDED | measurement | LOINC `5130-0` | `%dsdna%, %double stranded dna%, %anti-dna%` |
-| THYROID_AUTOANTIBODY | MEAS_ANY_RECORDED | measurement | LOINC `5382-7, 8098-6` | `%thyroid peroxidase%ab%, %anti%tpo%, %thyroglobulin%ab%` |
-
-Removed (0–0.02% prevalence): `ANY_IFNG`, `CD8_COUNT`.
-
-### 4C. Defined but inactive (not in active immuno lists)
-
-From `ImmunoIndicator` (defined in code, not currently included in `IMMUNO_INDICATOR_LIST`):
-
-- `ELEV_CRP`
-- `ELEV_ESR`
-- `ELEV_FERRITIN`
-- `ANY_IL6_OBS`
-- `ANY_TNFA_OBS`
-- `IMMUNE_RELATED_DX`
-- `SPECIALIST_VISITS`
-
-From `EnhImmunoIndicator` (defined in code, not currently included in `ENH_IMMUNO_INDICATOR_LIST`):
-
-- `RHEUMATOLOGY_VISIT`
-- `IMMUNOLOGY_VISIT`
-
----
-
-## 5. `mechsig_endo_enh`
-
-`baseline_ext` **plus** v1 (`ENDO_INDICATOR_LIST`) + v2
-(`ENH_ENDO_INDICATOR_LIST`).
-
-### 5A. v1 Endo
-
-| Indicator | Kind | Source | Codes / Patterns | Thresholds |
-|---|---|---|---|---|
-| ANTICOAG_THERAPY | DRUG_INGREDIENT_DESC | drug | RxNorm ingredients: `HEPARIN, WARFARIN, APIXABAN, RIVAROXABAN, DABIGATRAN ETEXILATE, EDOXABAN, ENOXAPARIN, DALTEPARIN, FONDAPARINUX` | — |
-| REPEATED_ANTICOAG_EXPOSURE | DRUG_REPEAT_AT_LEAST_N | drug | same ingredients | count ≥ 2 |
-| REPEATED_DDIMER_TESTING | MEAS_REPEAT_AT_LEAST_N | measurement | LOINC `48065-7, 3246-6, 71425-3` | count ≥ 2 |
-| APHERESIS | PROC_NAME_PATTERN | procedure | `%PLASMAPHERESIS%, %THERAPEUTIC PLASMA EXCHANGE%, %PLASMA EXCHANGE%` + LIKE `%apheresis%, %plasmapheresis%, %plasma exchange%` | — |
-
-### 5B. v2 Enhanced Endo
-
-| Indicator | Kind | Source | Codes / Patterns |
-|---|---|---|---|
-| VWF_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `6014-5, 27816-8`; LIKE `%von willebrand%, %vwf%` |
-| FACTOR_VIII_ORDERED | MEAS_ANY_RECORDED | measurement | LOINC `3209-4`; LIKE `%factor viii%, %factor 8%activity%` |
-| DVT_PE | COND_NAME_PATTERN | condition | `%DEEP VEIN THROMBOSIS%, %PULMONARY EMBOLISM%, %PULMONARY THROMBOEMBOLISM%` |
-| ARTERIAL_THROMBOSIS | COND_ANY_RECORDED | condition | DESCENDANTS `(312327, 4310996, 373503)` (MI, cerebral infarction, TIA) |
-| MYOCARDITIS_PERICARDITIS | COND_ANY_RECORDED | condition | DESCENDANTS `(314383, 320116)`; LIKE `%myocardit%, %pericardit%` |
-| AKI_DIAGNOSIS | COND_ANY_RECORDED | condition | DESCENDANTS `(197320,)` |
-| PROTEINURIA_DX | COND_NAME_PATTERN | condition | `%PROTEINURIA%, %ALBUMINURIA%` |
-| POTS_ORTHOSTATIC | COND_NAME_PATTERN | condition | `%POSTURAL ORTHOSTATIC TACHYCARDIA%, %ORTHOSTATIC HYPOTENSION%, %ORTHOSTATIC INTOLERANCE%`; LIKE `%pots%, %orthostatic%, %dysautonomia%, %postural tachycardia%` |
-| ANTIPLATELET_THERAPY | DRUG_INGREDIENT_DESC | drug | `clopidogrel, prasugrel, ticagrelor, dipyridamole`; LIKE `%clopidogrel%, %plavix%, %ticagrelor%, %brilinta%` |
-| ARRHYTHMIA_DX | COND_ANY_RECORDED | condition | DESCENDANTS `(313217, 314665, 316999, 4068155, 4103295)` |
-
-Removed: `ADAMTS13_ORDERED`, `EXERCISE_INTOLERANCE_DX` (0% prevalence).
-Dropped from active list as workup / redundancy proxies: `PT_INR_ORDERED`, `APTT_ORDERED`, `VASCULAR_IMAGING`, `CARDIAC_IMAGING_ORDERED`.
-
-### 5C. v2 Exploratory (also attached to `mechsig_all_enh`)
-
-| Indicator | Kind | Source | Codes / Patterns |
-|---|---|---|---|
-| TRYPTASE_ORDERED | MEAS_ANY_RECORDED | measurement | DIRECT `(4007807,)`; LIKE `%tryptase%` |
-| H1_H2_BLOCKER | DRUG_INGREDIENT_DESC | drug | `cetirizine, loratadine, fexofenadine, diphenhydramine, hydroxyzine, famotidine, ranitidine` with brand-name LIKE |
-| LEUKOTRIENE_ANTAGONIST | DRUG_INGREDIENT_DESC | drug | `montelukast, zafirlukast`; LIKE `%singulair%` |
-| URTICARIA_DX | COND_NAME_PATTERN | condition | `%URTICARIA%, %FLUSHING%, %ANGIOEDEMA%` |
-
-### 5D. Defined but inactive (not in active endo lists)
-
-From `EndoIndicator` (defined in code, not currently included in `ENDO_INDICATOR_LIST`):
-
-- `THROMBOTIC_EVENTS`
-- `MICROVASCULAR_INJURY`
-- `COAG_ACTIVATION_ANY`
-- `COAG_DDIMER_ELEV_PROXY`
-- `PLATELETS_ANY`
-- `COMPLEMENT_ACTIVITY`
-
-From `EnhEndoIndicator` (defined in code, not currently included in `ENH_ENDO_INDICATOR_LIST`):
-
-- `VASCULAR_IMAGING`
-- `PT_INR_ORDERED`
-- `APTT_ORDERED`
-- `CARDIAC_IMAGING_ORDERED`
-
----
-
-## 6. `mechsig_all_enh`
-
-Superset: `baseline_ext` + **every** v1 + v2 indicator above + all quantitative
-labs, CBC indices, composites, and multi-window temporal-divergence features.
-Built by `assemble_enhanced_feature_matrix()` and
-`build_enhanced_model_configs()` in
-[enhanced_mech_signals.py](../enhanced_mech_signals.py).
-
-### 6A. Numeric Lab Trajectories (`NUMERIC_LAB_SPECS`)
-
-Per lab, per feature window `{ws}_{we}` the extractor emits `_peak`, `_median`,
-`_last`, `_abnormal_count`, `_abnormal_any` columns
-(`f_lab_{window}_{name}_{stat}`).
-
-| Lab | LOINC | DIRECT | Abnormal cut-off | Unit |
-|---|---|---|---|---|
-| crp | `1988-5, 30522-7, 71426-1` | — | `>10` | mg/L |
-| esr | `30341-2, 18184-2` | — | `>20` | mm/hr |
-| ferritin | `2276-4` | `4176561` | `>300` | ng/mL |
-| ddimer | `48065-7, 48066-5, 48067-3, 71427-9` | — | `>0.5` | µg/mL FEU |
-| fibrinogen | `3255-7` | — | `>400` | mg/dL |
-| albumin | `1751-7` | — | `<3.5` | g/dL |
-| ldh | `2532-0, 14805-6` | — | `>250` | U/L |
-| creatinine | `2160-0` | — | `>1.2` | mg/dL |
-| ast | `1920-8` | `4189605` | `>40` | U/L |
-| alt | `1742-6` | `4189605` | `>40` | U/L |
-| troponin | `6598-7, 10839-9, 49563-0, 89579-7` | — | `>0.04` | ng/mL |
-| nt_probnp | `33762-6, 83107-3` | — | `>125` | pg/mL |
-| lactate | `2524-7` | — | `>2` | mmol/L |
-| platelets | `777-3, 26515-7` | `4267147` | `<150` or `>400` | 10³/µL |
-| pt_inr | `34714-6, 6301-6` | — | `>1.1` | INR |
-
-### 6B. CBC Components (`CBC_SPECS`) and Derived Indices
-
-LOINC codes used to pull counts:
-
-| Component | LOINC |
-|---|---|
-| neutrophils_abs | `751-8, 26499-4` |
-| lymphocytes_abs | `731-0, 26474-7` |
-| monocytes_abs | `742-7, 26484-6` |
-| eosinophils_abs | `711-2, 26449-9` |
-| rdw | `788-0, 30385-9` |
-
-Derived (per window):
-
-- `f_cbc_{w}_nlr_peak / _median` — neutrophils / lymphocytes
-- `f_cbc_{w}_plr_peak / _median` — platelets / lymphocytes
-- `f_cbc_{w}_sii_peak / _median` — (platelets × neutrophils) / lymphocytes
-- `f_cbc_{w}_persistent_lymphopenia` — ≥2 measurements with lymph `<1.0`
-- `f_cbc_{w}_monocytosis` — ≥1 measurement with mono `>1.0`
-- `f_cbc_{w}_eosinophilia` — ≥1 measurement with eos `>0.5`
-- `f_cbc_{w}_nlr_slope` — OLS slope of NLR over time
-- `f_cbc_{w}_lymph_delta`, `f_cbc_{w}_lymph_slope`
-
-### 6C. Composite Features
-
-Complement + coagulation (from labs & binary signals):
-
-- `f_comp_{w}_complement_ddimer` — complement present ∧ ddimer abnormal
-- `f_comp_{w}_complement_crp_ddimer` — all three abnormal
-- `f_comp_{w}_complement_crp_ddimer_count` — 0–3 count
-
-Organ-injury (from labs):
-
-- `f_comp_{w}_cardiac_injury` — troponin_abnormal ∨ nt_probnp_abnormal
-- `f_comp_{w}_cardiac_injury_score` — max severity ratio
-- `f_comp_{w}_renal_injury` — creatinine_abnormal
-- `f_comp_{w}_renal_injury_ratio` — creatinine ÷ 1.2
-
-GI-persistence cluster (window 30–180 d, built in
-`build_composite_features()`):
-
-| Feature | Source | Codes / LIKE |
+| Feature | Ancestors | Without the descendants of |
 |---|---|---|
-| f_comp_gi_chronic_diarrhea | condition | DESCENDANTS `(196523, 4091513, 196152)` |
-| f_comp_gi_abdominal_pain | condition | DESCENDANTS `(200219, 4103703)` |
-| f_comp_gi_nausea_vomiting | condition | DESCENDANTS `(27674, 4101344)` |
-| f_comp_gi_endoscopy | procedure | `concept_name LIKE '%ENDOSCOP%, %COLONOSCOP%, %SIGMOIDOSCOP%'` |
-| f_comp_gi_biopsy | procedure | LIKE `%BIOPSY%GI%, %BIOPSY%INTESTIN%, %BIOPSY%COLON%, %BIOPSY%GASTRIC%` |
-| f_comp_gi_ppi | drug | ingredients `omeprazole, pantoprazole, lansoprazole, esomeprazole, rabeprazole` |
-| f_comp_gi_antidiarrheal | drug | ingredients `loperamide, bismuth, cholestyramine, diphenoxylate` |
-| f_comp_gi_any | derived | OR of the above |
-| f_comp_gi_burden_score | derived | count (0–7) |
+| f_ext_sym_palpitations | 315078 Palpitations | |
+| f_ext_sym_neurocog | 46271045 Neurocognitive disorder, 443432 Impaired cognition | 4182210 Dementia, 40277917 Intellectual disability |
+| f_ext_sym_insomnia | 436962 Insomnia | |
+| f_ext_sym_tachycardia | 444070 Tachycardia | 313217 Atrial fibrillation, 314665 Atrial flutter |
 
-### 6D. Temporal-Divergence Composites (multi-window)
+### 2F. Chronic viral hepatitis
 
-Built by `build_temporal_divergence_composites()`. Fires when window
-`start_day ≥ post_acute_days` (default 30) **and**
-`end_day ≤ max_window_end_day` (leakage guard).
+`f_ext_hepatitis_b` 4281232 and `f_ext_hepatitis_c` 197494, on or before the index date.
 
-| Composite | Substrings matched on binary signals | Mechanism |
-|---|---|---|
-| f_comp_td_prolonged_inflammation | `immuno_elev_crp, immuno_elev_esr` | immuno |
-| f_comp_td_post_acute_respiratory | `enh_viral_resp_dx_any` | viral |
-| f_comp_td_sustained_coag | `endo_coag_activation_any, endo_coag_ddimer_elev_proxy, endo_repeated_ddimer_testing` | endo |
-| f_comp_td_emerging_dysautonomia | `enh_endo_pots_orthostatic` | endo |
-| f_comp_td_late_autoimmune | `enh_immuno_ana_ordered, enh_immuno_antiphospholipid_ordered, enh_immuno_rheumatology_visit, enh_immuno_new_rheum_dx` | immuno |
-| f_comp_td_persistent_cytokine | `immuno_any_il6, immuno_any_tnfa` | immuno |
-| f_comp_td_unresolved_thrombosis | `enh_endo_dvt_pe, endo_thrombotic_events` | endo |
-| f_comp_td_multisystem_late | count of mechanisms (0–3) with ≥1 post-acute hit | all |
+### 2G. SARS-CoV-2 antibody tests, up to the end of the acute window
 
-### 6E. Routing of labs / CBC / composites into mech-signal configs
+Tests with LOINC 94661-6, 94563-4, 94769-7, 94505-5, 94762-2 or 94564-2. Positive: 45884084, 45877985, 45881802;
+negative: 45878583, 45880296, 45884092.
 
-`build_enhanced_model_configs()` assigns each quantitative feature to **exactly
-one** single-mechanism config; `mechsig_all_enh` receives all of them.
-
-- **→ immuno:** crp, esr, ferritin, albumin, ldh, lactate, NLR, SII,
-  persistent_lymphopenia, monocytosis, eosinophilia, complement + CRP
-  composites.
-- **→ endo:** ddimer, fibrinogen, pt_inr, aptt, troponin, nt_probnp,
-  creatinine, platelets, ast, alt, PLR, RDW, cardiac/renal-injury composites,
-  coag + thrombosis composites, dysautonomia composites.
-- **→ viral:** GI-persistence composites, post-acute respiratory divergence.
-- **Only in `mechsig_all_enh`:** `f_comp_td_multisystem_late`.
-
----
-
-## 7. OMOP2OBO / HPO symptom mapping
-
-When `use_hpo_symptoms=True`, Family B symptoms are resolved through the
-**OMOP2OBO v2.0.0 N3C Enclave** mapping artifact instead of SNOMED
-`concept_ancestor`.
-
-- **Artifact:** `data/omop2obo/OMOP2OBO_v2.0.0_N3C_Enclave_CSV_concept_set_expression_items.csv`
-- **Module:** [omop2obo_mapping.py](../omop2obo_mapping.py)
-
-### 7A. CSV columns consumed
-
-| Column | Use |
+| Feature | Definition |
 |---|---|
-| `concept_id` | OMOP standard concept ID |
-| `ontology_id` | HPO curie (e.g. `HP:0001945`) |
-| `ontology_label` | HPO term label |
-| `mapping_category` | quality tier (see below) |
+| f_ext_sars_cov2_ab_ever_positive, _ever_negative | any positive, any negative result |
+| f_ext_sars_cov2_ab_n_tests | number of positive or negative results |
+| f_ext_sars_cov2_ab_wave_at_first_positive | period (1 to 5 as in 2C, 6 = other date) of the first positive result; 0 = none |
+| f_ext_sars_cov2_ab_n_titer_measurements | number of numeric results |
 
-### 7B. Quality-tier filter (`TRUSTED_CATEGORIES`)
+### 2H. Engagement control
 
-Kept by default:
+`f_eng_n_encounters_pre_index_1y`: visits that start in the 365 days before the index date. It is forced past the
+prevalence filter and Boruta into every model from `baseline_ext` on.
 
-- Automatic One-to-One Concept
-- Automatic One-to-Many Concept
-- Automatic One-to-One Ancestor
-- Automatic One-to-Many Ancestor
-- Manual One-to-One Concept
-- Manual One-to-Many Concept
-
-Excluded: *Cosine Similarity One-to-One Concept*.
-
-### 7C. Target HPO set
-
-Core 14 Antony symptoms + 5 extras (listed in [§1B](#1b-acute-symptoms--family-b)). Each
-`f_sym_hpo_*` feature is fired when any of the OMOP concept IDs mapped to the
-target HPO curie appears in the patient's acute-window
-`condition_occurrence`.
-
-### 7D. Runtime flow (`extract_acute_symptoms_hpo`)
-
-1. Load CSV, filter to `TRUSTED_CATEGORIES`.
-2. `build_concept_to_hpo_lookup()` → `dict[concept_id] → set[HP:xxxx]`.
-3. Query acute-window `condition_occurrence` for the cohort — one
-   `(person_id, condition_concept_id)` row per patient/condition.
-4. For each row, look up HPO terms; if any match a target HPO, set
-   `f_sym_hpo_<symptom> = 1`.
-5. Result merged into the feature matrix alongside (or replacing) the
-   SNOMED-ancestor `f_sym_*` columns.
-
-### 7E. Reverse map used for sanity checks
-
-`SNOMED_ANCESTOR_TO_HPO` maps each SNOMED ancestor concept ID back to its HPO
-curie, enabling validation that the HPO path reproduces the SNOMED-based
-cohort extraction.
+Counts of utilization in the acute window were removed during development, because they acted as near-sufficient
+statistics for the mechanism test indicators, and a post-acute encounter count was removed because it leaked the
+outcome.
 
 ---
 
-## 8. Indicator-kind & concept-source glossary
+## 3. Mechanism features
 
-### 8A. `IndicatorKind` → SQL shape
+<!-- generated by scripts/make_feature_catalog.py --docs: begin -->
 
-Defined in [mech_signals_common.py](../mech_signals_common.py).
+### Indicators: viral
+
+| Indicator | Event | Rule | Codes |
+|---|---|---|---|
+| REPEATED_POS_SARS_COV2_TEST | Repeated positive PCR/antigen tests (>=2 positives) | MEAS_REPEAT_AT_LEAST_N, at least 2 records | concepts: 706169; 586526; 706170; 706163; 723476<br>results: 45884084; 45877985 |
+| PERSISTENT_POS_SARS_COV2_STRICT | Persistent SARS-CoV-2 positivity (index pos + >=1 in-window positive >=21d post-index, no intervening negative) | MEAS_PERSISTENT_POSITIVITY, positive on day 21 or later, the index date counts as the first positive | concepts: 706169; 586526; 706170; 706163; 723476<br>LOINC: 94500-6; 94309-2; 94759-8; 94660-8; 94306-8; 94531-1; 94534-5; 94565-9; 94308-4; 95406-5; 94640-0; 94558-4<br>results: 45884084; 45877985; 36715206; 45880296; 45878583; 1261264 |
+| PERSISTENT_POS_SARS_COV2_14D | Persistent SARS-CoV-2 positivity (index pos + >=1 in-window positive >=14d post-index, no intervening negative) | MEAS_PERSISTENT_POSITIVITY, positive on day 14 or later, the index date counts as the first positive | concepts: 706169; 586526; 706170; 706163; 723476<br>LOINC: 94500-6; 94309-2; 94759-8; 94660-8; 94306-8; 94531-1; 94534-5; 94565-9; 94308-4; 95406-5; 94640-0; 94558-4<br>results: 45884084; 45877985; 36715206; 45880296; 45878583; 1261264 |
+| PERSISTENT_POS_SARS_COV2_ANY | Persistent SARS-CoV-2 positivity (>=2 positives, no negative between; any timing) | MEAS_PERSISTENT_POSITIVITY | concepts: 706169; 586526; 706170; 706163; 723476<br>LOINC: 94500-6; 94309-2; 94759-8; 94660-8; 94306-8; 94531-1; 94534-5; 94565-9; 94308-4; 95406-5; 94640-0; 94558-4<br>results: 45884084; 45877985; 36715206; 45880296; 45878583; 1261264 |
+| REPEATED_COVID_DX | Repeated COVID-19 diagnoses (>=2 episodes >=30d apart) | COND_EPISODES_GAP, at least 2 episodes, 30 or more days apart | concepts: 37311061 |
+| EBV_PCR_ANY_VALUE | EBV DNA test (any result/value recorded) | MEAS_ANY_RECORDED, with a result | concepts: 3050637; 3032629; 3043849; 3037329; 3017470; 3014258; 3000453; 3050079; 1761893; 1761344<br>source value like: `%ebv%pcr%; %epstein%pcr%` |
+| CMV_PCR_ANY_VALUE | CMV DNA test (any result/value recorded) | MEAS_ANY_RECORDED, with a result | concepts: 43055120; 43055121; 3036319; 3020229; 3011927<br>descendants of: 37172169<br>source value not like: `%elisa%` |
+| CMV_DX | Cytomegalovirus (CMV) diagnosis | COND_ANY_RECORDED | descendants of: 440032 |
+| HHV6_PCR_ANY_VALUE | HHV-6 DNA test (any result/value recorded) | MEAS_ANY_RECORDED, with a result | concepts: 3047693; 3049314; 21493358; 3031625; 3049401; 3052811; 1761324; 3029493; 3965815 |
+| REMDESIVIR | Remdesivir exposure (any; descendants) | DRUG_ANY_RECORDED | descendants of: 37499271 |
+| NIRMATRELVIR | Nirmatrelvir exposure (any; descendants) | DRUG_ANY_RECORDED | descendants of: 702530 |
+| RITONAVIR | Ritonavir exposure (any; descendants) | DRUG_ANY_RECORDED | descendants of: 1748921 |
+| OTHER_COVID_DAAS | Other COVID-19 antiviral: molnupiravir | DRUG_ANY_RECORDED | descendants of: 702536 |
+| ANY_COVID_ANTIVIRAL | Any COVID-19 antiviral: remdesivir, nirmatrelvir or molnupiravir | DRUG_ANY_RECORDED | descendants of: 37499271; 702530; 702536 |
+| REPEATED_COVID_ANTIVIRAL | Repeated COVID-19 antiviral treatment (>=2 courses, >=14d apart) | DRUG_EPISODES_GAP, at least 2 episodes, 14 or more days apart | ingredients: REMDESIVIR; NIRMATRELVIR; MOLNUPIRAVIR |
+| EBV_EARLY_ANTIGEN | EBV early antigen antibody (reactivation marker) | MEAS_ANY_RECORDED, with a result | concepts: 3029892; 3006627; 3011390<br>source value like: `%ebv%early antigen%; %ebv%ea-d%` |
+| EBV_VCA_IGM | EBV capsid IgM (acute infection or reactivation marker) | MEAS_ANY_RECORDED, with a result | concepts: 3007844<br>source value like: `%ebv%vca%igm%; %ebv%capsid%igm%` |
+| SARS_COV2_NUCLEOCAPSID_IGG | SARS-CoV-2 nucleocapsid IgG (prior infection marker) | MEAS_ANY_RECORDED, with a result | concepts: 1988397<br>source value like: `%nucleocapsid%igg%; %sars%cov%nucleocapsid%; %covid%nucleocapsid%` |
+| SARS_COV2_IGG_MEASURED | SARS-CoV-2 IgG measured (any target) | MEAS_ANY_RECORDED, with a result | concepts: 706177; 723474; 1988202<br>source value like: `%sars%igg%; %covid%igg%` |
+| SARS_COV2_IGM | SARS-CoV-2 IgM (early/acute humoral response) | MEAS_ANY_RECORDED, with a result | concept name like: `%SARS%COV%2%IGM%`<br>source value like: `%sars%cov%igm%; %covid%igm%` |
+
+### Indicators: immunoinflammatory
+
+| Indicator | Event | Rule | Codes |
+|---|---|---|---|
+| ANY_IL6 | Cytokine activity: IL-6 measured (any result recorded) [measurement + observation] | MEAS_OR_OBS_ANY, with a result | concepts: 4332015; 42529420; 4150054<br>LOINC: 26881-3 |
+| ANY_TNFA | Cytokine activity: TNF-alpha measured (any result recorded) [measurement + observation] | MEAS_OR_OBS_ANY, with a result | concepts: 4225604; 4216487<br>concept name like: `%TNF%ALPHA%; %TUMOR NECROSIS FACTOR%`<br>not the concepts: 46235360 |
+| ANY_IL12 | Cytokine activity: IL-12 measured (any result recorded) | MEAS_ANY_RECORDED, with a result | descendants of: 3034621 |
+| ANY_LYMPH_ABS | Immune cell imbalance: Lymphocyte absolute count measured (any result) | MEAS_ANY_RECORDED, with a result | concepts: 37208689<br>descendants of: 4254663<br>LOINC: 731-0; 26474-7 |
+| ANY_NEUT_ABS | Immune cell imbalance: Neutrophil absolute count measured (any result) | MEAS_ANY_RECORDED, with a result | concepts: 4148615<br>LOINC: 751-8; 26499-4 |
+| NLR_COMPUTABLE | Immune cell imbalance: NLR computable (neutrophils & lymphocytes numeric same date) | MEAS_PAIRED_SAME_DATE_NUMERIC | LOINC: 731-0; 26474-7; 751-8; 26499-4 |
+| PERSISTENT_CRP | Repeated inflammatory labs: CRP > 10 mg/L in >=2 episodes >=30d apart | MEAS_ELEV_EPISODES_GAP, at least 2 episodes, 30 or more days apart, above 10 | concepts: 4208414<br>LOINC: 1988-5; 30522-7<br>units: mg/l; (none) |
+| IMMUNOMOD_DRUGS | Immunomodulatory therapy: systemic corticosteroids, DMARDs, biologics and JAK inhibitors | DRUG_INGREDIENT_DESC | ingredients: prednisone; prednisolone; methylprednisolone; dexamethasone; hydrocortisone; methotrexate; azathioprine; mycophenolate mofetil; leflunomide; sulfasalazine; hydroxychloroquine; adalimumab; infliximab; etanercept; rituximab; tocilizumab; abatacept; ustekinumab; tofacitinib; baricitinib; upadacitinib<br>source value like: `%prednisone%; %dexamethasone%; %methylprednisolone%; %methotrexate%; %hydroxychloroquine%; %rituximab%; %tocilizumab%`<br>source value not like: `%cream%; %ointment%; %lotion%; %topical%; % gel%; %eye%; %ear %; %ophth%; %otic%; %nasal%; %suppos%; %rectal%; %enema%; %shampoo%; %foam%; %mouth%` |
+| NEUTROPHIL_ANTIBODY_OBS | Immune cell imbalance: Neutrophil antibody observed (any result recorded) [OBSERVATION domain] | OBS_ANY_RECORDED, with a result | concepts: 35624339 |
+| PNEUMONIA_DX | Pneumonia diagnosis, without COVID-19 pneumonia | COND_ANY_RECORDED | descendants of: 255848<br>not the descendants of: 3661408; 40479642<br>not the concepts: 261326 |
+| LYME_DISEASE_DX | Lyme disease diagnosis | COND_ANY_RECORDED | descendants of: 440638 |
+| OPPORTUNISTIC_INFECTION | Opportunistic infection suggesting immunosuppression | COND_ANY_RECORDED | descendants of: 29735; 28974; 260041; 4331364; 440653; 440035; 433134; 434281; 438350 |
+| INFLUENZA_A_DX | Influenza A diagnosis | COND_ANY_RECORDED | descendants of: 40483537 |
+| INFLUENZA_B_DX | Influenza B diagnosis | COND_ANY_RECORDED | descendants of: 4080680 |
+| RSV_DX | Respiratory syncytial virus (RSV) diagnosis | COND_ANY_RECORDED | descendants of: 437222 |
+| HEPATITIS_E_DX | Hepatitis E diagnosis | COND_ANY_RECORDED | descendants of: 45769824 |
+| RECURRENT_RESPIRATORY_INFECTION | Recurrent respiratory tract infections (>=2 episodes >=30d apart), without COVID-19 | COND_EPISODES_GAP, at least 2 episodes, 30 or more days apart | descendants of: 4181583; 4175297; 255848; 260139<br>not the descendants of: 3661408; 40479642<br>not the concepts: 261326 |
+| COMPLEMENT_C3_ORDERED | Complement C3 test with result | MEAS_ANY_RECORDED, with a result | LOINC: 4485-9<br>source value like: `%complement c3%; %complement 3%` |
+| COMPLEMENT_C4_ORDERED | Complement C4 test with result | MEAS_ANY_RECORDED, with a result | LOINC: 4498-2<br>source value like: `%complement c4%; %complement 4%`<br>not the concepts: 3022420 |
+| COMPLEMENT_CH50_ORDERED | Complement CH50/AH50 test with result | MEAS_ANY_RECORDED, with a result | LOINC: 4532-8<br>concept name like: `%COMPLEMENT%CH50%; %COMPLEMENT%AH50%; %COMPLEMENT%TOTAL%HEMOLYTIC%`<br>source value like: `%ch50%; %total complement%; %total hemolytic%` |
+| ANA_ORDERED | ANA test with result | MEAS_ANY_RECORDED, with a result | LOINC: 8061-4; 42254-3; 5048-4<br>source value like: `%antinuclear%antibod%; %ana %screen%; %ana %titer%` |
+| RF_ORDERED | Rheumatoid factor with result | MEAS_ANY_RECORDED, with a result | LOINC: 11572-5<br>source value like: `%rheumatoid factor%` |
+| ANTI_CCP_ORDERED | Anti-CCP antibody with result | MEAS_ANY_RECORDED, with a result | LOINC: 53027-9<br>concept name like: `%ANTI%CCP%; %CYCLIC CITRULLINATED PEPTIDE%`<br>source value like: `%anti%ccp%; %cyclic citrullinated%` |
+| ANTIPHOSPHOLIPID_ORDERED | Any antiphospholipid antibody test with result (aCL, B2GP1, LAC) | MEAS_ANY_RECORDED, with a result | concepts: 3019174; 3032493; 40759273; 3034807; 3010297<br>concept name like: `%ANTIPHOSPHOLIPID%; %ANTICARDIOLIPIN%; %BETA-2 GLYCOPROTEIN%; %B2 GLYCOPROTEIN%; %LUPUS ANTICOAGULANT%`<br>source value like: `%antiphospholipid%; %anticardiolipin%; %lupus anticoag%; %beta-2 glycoprotein%` |
+| NEW_RHEUM_DX | New rheumatologic diagnosis (none before the index date) | COND_ANY_RECORDED, none before the index date | descendants of: 80809; 257628; 134442; 80182; 80800; 254443; 255348; 313223; 606328; 4101602; 436642; 314963; 4290976; 314381; 42535714; 196431 |
+| JAK_INHIBITOR | JAK inhibitor exposure in window | DRUG_INGREDIENT_DESC | ingredients: tofacitinib; baricitinib; ruxolitinib; upadacitinib<br>source value like: `%tofacitinib%; %xeljanz%; %baricitinib%; %olumiant%; %ruxolitinib%`<br>source value not like: `%cream%; %ointment%; %lotion%; %topical%; % gel%; %eye%; %ear %; %ophth%; %otic%; %nasal%; %suppos%; %rectal%; %enema%; %shampoo%; %foam%; %mouth%` |
+| DMARD_INITIATION | DMARD started (none before the index date) | DRUG_INGREDIENT_DESC, none before the index date | ingredients: methotrexate; hydroxychloroquine; sulfasalazine; leflunomide; azathioprine; mycophenolate; mycophenolate mofetil; mycophenolic acid<br>source value like: `%methotrexate%; %hydroxychloroquine%; %plaquenil%; %sulfasalazine%; %leflunomide%`<br>source value not like: `%intrathecal%; %chemo%; %bicarb%` |
+| IVIG_EXPOSURE | IVIG exposure in window | DRUG_INGREDIENT_DESC | ingredients: immunoglobulin G<br>source value like: `%immune glob%(g%; %immune glob%g %; %gamunex%; %gammagard%; %privigen%; %octagam%`<br>source value not like: `%hyperimmune%; %placebo%; %rho(d)%; %rhogam%; %hepatitis%; %tetanus%; %rabies%; %botul%; %cytomeg%; %varicella%; %thymocyte%` |
+| ANY_IL1B | IL-1β measured (any result recorded) | MEAS_ANY_RECORDED, with a result | concept name like: `%INTERLEUKIN%1%BETA%`<br>source value like: `%il-1%beta%; %il1b%; %interleukin 1b%` |
+| CD4_COUNT | CD4+ T-cell count ordered | MEAS_ANY_RECORDED, with a result | LOINC: 24467-3<br>source value like: `%cd4%count%; %cd4%abs%; %t-helper%` |
+| DSDNA_ANTIBODY | Anti-dsDNA antibody with result | MEAS_ANY_RECORDED, with a result | LOINC: 5130-0; 6457-6; 34187-5<br>source value like: `%dsdna%; %double stranded dna%` |
+| THYROID_AUTOANTIBODY | Thyroid autoantibody with result (TPO or thyroglobulin Ab) | MEAS_ANY_RECORDED, with a result | LOINC: 5382-7; 8098-6<br>source value like: `%thyroid peroxidase%ab%; %anti%tpo%; %thyroglobulin%ab%` |
+
+### Indicators: endothelial
+
+| Indicator | Event | Rule | Codes |
+|---|---|---|---|
+| ANTICOAG_THERAPY | Anticoagulation therapy (heparin/DOACs/warfarin) | DRUG_INGREDIENT_DESC | ingredients: HEPARIN; WARFARIN; APIXABAN; RIVAROXABAN; DABIGATRAN ETEXILATE; EDOXABAN; ENOXAPARIN; DALTEPARIN; FONDAPARINUX<br>source value like: `%heparin%; %warfarin%; %apixaban%; %eliquis%; %rivaroxaban%; %xarelto%; %enoxaparin%; %lovenox%`<br>source value not like: `%flush%; %heparin%lock%; %100 unit/ml%syringe%; %10 unit/ml%syringe%; %1,000 unit/500 ml%; %2,000 unit/1,000 ml%; %4,000 unit/1,000 ml%; %5,000 unit/500 ml%` |
+| APHERESIS | Apheresis (plasmapheresis / therapeutic plasma exchange) | PROC_NAME_PATTERN | concept name like: `%PLASMAPHERESIS%; %THERAPEUTIC PLASMA EXCHANGE%; %PLASMA EXCHANGE%` |
+| REPEATED_DDIMER_TESTING | Repeated D-dimer testing (>=2 rows) | MEAS_REPEAT_AT_LEAST_N, at least 2 records | LOINC: 48065-7 |
+| REPEATED_ANTICOAG_EXPOSURE | Repeated anticoagulant exposure (>=2 rows) | DRUG_REPEAT_AT_LEAST_N, at least 2 records | ingredients: HEPARIN; WARFARIN; APIXABAN; RIVAROXABAN; DABIGATRAN ETEXILATE; EDOXABAN; ENOXAPARIN; DALTEPARIN; FONDAPARINUX<br>source value not like: `%flush%; %heparin%lock%; %100 unit/ml%syringe%; %10 unit/ml%syringe%; %1,000 unit/500 ml%; %2,000 unit/1,000 ml%; %4,000 unit/1,000 ml%; %5,000 unit/500 ml%` |
+| VWF_ORDERED | von Willebrand factor test with result | MEAS_ANY_RECORDED, with a result | LOINC: 6014-5; 27816-8<br>source value like: `%von willebrand%; %vwf%` |
+| FACTOR_VIII_ORDERED | Factor VIII activity with result | MEAS_ANY_RECORDED, with a result | LOINC: 3209-4<br>source value like: `%factor viii%; %factor 8%activity%` |
+| DVT_PE | DVT or PE diagnosis | COND_ANY_RECORDED | descendants of: 4133004; 440417<br>not the descendants of: 40479606 |
+| ARTERIAL_THROMBOSIS | Arterial thrombotic event (MI, stroke), without TIA | COND_ANY_RECORDED | concepts: 4329847<br>descendants of: 312327; 443454; 4310996<br>not the concepts: 37309626<br>source value not like: `%myocardial infarction type 2%; %myocardial infarction, type 2%; %type 2 myocardial infarction%; %type 2 mi (%` |
+| MYOCARDITIS_PERICARDITIS | Myocarditis or pericarditis diagnosis | COND_ANY_RECORDED | descendants of: 314383; 4138837 |
+| AKI_DIAGNOSIS | Acute kidney injury diagnosis | COND_ANY_RECORDED | concepts: 761083<br>descendants of: 197320; 444044; 40481064 |
+| PROTEINURIA_DX | Proteinuria / albuminuria diagnosis or observation | COND_NAME_PATTERN | concept name like: `%PROTEINURIA%; %ALBUMINURIA%`<br>not named: `%ANEMIA%` |
+| POTS_ORTHOSTATIC | POTS or orthostatic intolerance diagnosis | COND_NAME_PATTERN | concept name like: `%POSTURAL ORTHOSTATIC TACHYCARDIA%; %ORTHOSTATIC HYPOTENSION%; %ORTHOSTATIC INTOLERANCE%` |
+| ANTIPLATELET_THERAPY | Antiplatelet therapy in window | DRUG_INGREDIENT_DESC | ingredients: clopidogrel; prasugrel; ticagrelor; dipyridamole; aspirin; cangrelor; cilostazol<br>source value like: `%clopidogrel%; %plavix%; %ticagrelor%; %brilinta%` |
+| ARRHYTHMIA_DX | Arrhythmia diagnosis (any type) | COND_ANY_RECORDED | concepts: 45877319<br>descendants of: 44784217; 4103295 |
+
+### Indicators: mast cell (combined set only)
+
+| Indicator | Event | Rule | Codes |
+|---|---|---|---|
+| TRYPTASE_ORDERED | Tryptase test ordered | MEAS_ANY_RECORDED | concepts: 4007807<br>source value like: `%tryptase%` |
+| H1_H2_BLOCKER | H1 or H2 blocker exposure in window | DRUG_INGREDIENT_DESC | ingredients: cetirizine; loratadine; fexofenadine; diphenhydramine; hydroxyzine; famotidine; ranitidine; levocetirizine; desloratadine; cimetidine; nizatidine<br>source value like: `%cetirizine%; %zyrtec%; %loratadine%; %claritin%; %fexofenadine%; %allegra%; %diphenhydramine%; %benadryl%; %famotidine%; %pepcid%`<br>source value not like: `%mouthwash%; %lidocaine%; %topical%; %cream%` |
+| LEUKOTRIENE_ANTAGONIST | Leukotriene antagonist exposure in window | DRUG_INGREDIENT_DESC | ingredients: montelukast; zafirlukast<br>source value like: `%montelukast%; %singulair%; %zafirlukast%` |
+| URTICARIA_DX | Urticaria or flushing diagnosis | COND_NAME_PATTERN | concept name like: `%URTICARIA%; %FLUSHING%; %ANGIOEDEMA%`<br>not named: `%MENOPAUS%; %CLIMACTERIC%` |
+
+### Indicators: symptom proxies (sensitivity set only)
+
+| Indicator | Event | Rule | Codes |
+|---|---|---|---|
+| GI_DX_ANY | GI diagnosis (diarrhea, abdominal pain, nausea or vomiting) in window | COND_ANY_RECORDED | descendants of: 196523; 200219; 31967; 441408<br>not the descendants of: 194696; 26727 |
+| RESP_DX_ANY | Respiratory symptoms (cough, dyspnea) in window | COND_ANY_RECORDED | descendants of: 254761; 312437 |
+
+### Laboratory analytes and blood counts
+
+Results are converted to the unit in the table. A result without a unit, or with an unknown one, is used
+only if it lies in the plausible range. Troponin results are divided by the upper limit of their assay.
+
+| Feature | Set | LOINC | Unit | Recorded as | Converted | Plausible | Divided by | Abnormal |
+|---|---|---|---|---|---|---|---|---|
+| crp | immunoinflammatory | 1988-5; 30522-7; 71426-1 | mg/L | mg/l | mg/dl x 10; ug/ml x 1 | 0 to 1000 |  | >10 |
+| esr | immunoinflammatory | 30341-2; 18184-2; 4537-7 | mm/hr | mm/hr; mm | mm/h x 1; mm/1hr x 1; mm/1h x 1 | 0 to 200 |  | >20 |
+| ferritin | immunoinflammatory | 2276-4 | ng/mL | ng/ml | ug/l x 1 | 0 to 200000 |  | >300 |
+| ddimer | endothelial | 48065-7; 48066-5; 48067-3; 71427-9 | ug/mL FEU | ug/mlfeu; mg/lfeu | ng/mlfeu x 0.001; ug/lfeu x 0.001 | 0 to 200 |  | >0.5 |
+| fibrinogen | endothelial | 3255-7 | mg/dL | mg/dl | g/l x 100 | 10 to 3000 |  | >400 |
+| albumin | immunoinflammatory | 1751-7 | g/dL | g/dl | g/l x 0.1 | 0.3 to 8 |  | <3.5 |
+| ldh | immunoinflammatory | 2532-0; 14805-6; 14804-9 | U/L | u/l; iu/l | units/l x 1; unit/l x 1 | 10 to 50000 |  | >250 |
+| creatinine | endothelial | 2160-0 | mg/dL | mg/dl | umol/l x 0.0113122 | 0.05 to 50 |  | >1.2 |
+| ast | endothelial | 1920-8 | U/L | u/l; iu/l | units/l x 1; unit/l x 1 | 1 to 50000 |  | >40 |
+| alt | endothelial | 1742-6 | U/L | u/l; iu/l | units/l x 1; unit/l x 1 | 1 to 50000 |  | >40 |
+| troponin | endothelial | 6598-7; 10839-9; 49563-0 | ratio to the upper limit of the assay | ng/ml | ug/l x 1; ng/l x 0.001; pg/ml x 0.001 | 0 to 1000 | 0.04 | >1 |
+| troponin | endothelial | 89579-7; without a code: `%hs%tropon%` | ratio to the upper limit of the assay | ng/l | pg/ml x 1; ng/ml x 1000 | 0 to 1000000 | 14.0 | >1 |
+| nt_probnp | endothelial | 33762-6; 83107-3 | pg/mL | pg/ml | ng/l x 1 | 0 to 1000000 |  | >125 |
+| lactate | immunoinflammatory | 2524-7; 2519-7; 2518-9; 32693-4 | mmol/L | mmol/l | meq/l x 1 | 0 to 50 |  | >2 |
+| platelets | endothelial | 777-3; 26515-7 | 10^3/uL | k/ul; x103/ul; x10e3/ul; thous/ul; x10; /mm | k/mm3 x 1; k/cumm x 1; th/ul x 1; thousand/ul x 1; 10*3/ul x 1; 10^3/ul x 1; x10^3/ul x 1; x10*3/ul x 1; 10e3/ul x 1; x10(3)/ul x 1; 10*9/l x 1; 10^9/l x 1; x10^9/l x 1; x10e9/l x 1; /ul x 0.001; cells/ul x 0.001; /mm3 x 0.001; cells/mm3 x 0.001; /cumm x 0.001 | 0 to 5000 |  | >400 |
+| pt_inr | endothelial | 34714-6; 6301-6 | INR |  | ratio x 1; inr x 1 | 0.5 to 50 |  | >1.1 |
+| Neutrophil-to-lymphocyte ratio | immunoinflammatory | neutrophils_abs: 751-8; 26499-4 \| lymphocytes_abs: 731-0; 26474-7 | ratio |  |  |  |  |  |
+| Systemic immune-inflammation index | immunoinflammatory | platelets: 777-3; 26515-7 \| neutrophils_abs: 751-8; 26499-4 \| lymphocytes_abs: 731-0; 26474-7 | 10^3/uL |  |  |  |  |  |
+| Platelet-to-lymphocyte ratio | endothelial | platelets: 777-3; 26515-7 \| lymphocytes_abs: 731-0; 26474-7 | ratio |  |  |  |  |  |
+| Red-cell distribution width | endothelial | rdw: 788-0; 30385-9 | % |  |  |  |  |  |
+| Lymphocyte count | immunoinflammatory | lymphocytes_abs: 731-0; 26474-7 | 10^3/uL |  |  |  |  | <1.0 |
+| Monocyte count | immunoinflammatory | monocytes_abs: 742-7; 26484-6 | 10^3/uL |  |  |  |  | >1.0 |
+| Eosinophil count | immunoinflammatory | eosinophils_abs: 711-2; 26449-9 | 10^3/uL |  |  |  |  | >0.5 |
+
+### Composites
+
+| Composite | Set | Components | Rule | Windows | Columns |
+|---|---|---|---|---|---|
+| Complement and D-dimer | immunoinflammatory | complement test (C3, C4 or CH50); abnormal D-dimer | both present | the model's window | f_comp_<window>_complement_ddimer |
+| Complement, CRP and D-dimer | immunoinflammatory | complement test (C3, C4 or CH50); abnormal CRP; abnormal D-dimer | flag if all are present; count 0-3 | the model's window | f_comp_<window>_complement_crp_ddimer; f_comp_<window>_complement_crp_ddimer_count |
+| Cardiac injury | endothelial | abnormal troponin; abnormal NT-proBNP | flag if any is present; score = larger of the troponin peak ratio and the NT-proBNP peak / 125 | the model's window | f_comp_<window>_cardiac_injury; f_comp_<window>_cardiac_injury_score |
+| Renal injury | endothelial | abnormal creatinine | flag; ratio = creatinine peak / 1.2 | the model's window | f_comp_<window>_renal_injury; f_comp_<window>_renal_injury_ratio |
+| Gastrointestinal burden | symptom proxies (sensitivity set only) | diarrhea, abdominal pain, nausea and vomiting diagnoses; gastrointestinal endoscopy; gastrointestinal biopsy; proton-pump inhibitor; antidiarrheal drug | one flag each; any of the seven; count 0-7 | the model's window | f_comp_gi_chronic_diarrhea; f_comp_gi_abdominal_pain; f_comp_gi_nausea_vomiting; f_comp_gi_endoscopy; f_comp_gi_biopsy; f_comp_gi_ppi; f_comp_gi_antidiarrheal; f_comp_gi_any; f_comp_gi_burden_score |
+| Prolonged inflammation | immunoinflammatory | crp_abnormal_any; esr_abnormal_any | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_crp_esr_elevated; f_comp_td_crp_esr_elevated_n_windows |
+| Late respiratory | symptom proxies (sensitivity set only) | sym_resp_dx_any | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_post_acute_respiratory; f_comp_td_post_acute_respiratory_n_windows |
+| Sustained coagulation | endothelial | ddimer_abnormal_any; endo_repeated_ddimer_testing | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_sustained_coag; f_comp_td_sustained_coag_n_windows |
+| Emerging dysautonomia | endothelial | enh_endo_pots_orthostatic | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_emerging_dysautonomia; f_comp_td_emerging_dysautonomia_n_windows |
+| Late autoimmune | immunoinflammatory | enh_immuno_ana_ordered; enh_immuno_antiphospholipid_ordered; enh_immuno_new_rheum_dx | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_late_autoimmune; f_comp_td_late_autoimmune_n_windows |
+| Persistent cytokine | immunoinflammatory | immuno_any_il6; immuno_any_tnfa | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_persistent_cytokine; f_comp_td_persistent_cytokine_n_windows |
+| Unresolved thrombosis | endothelial | enh_endo_dvt_pe; enh_endo_arterial_thrombosis | flag if any component is 1; number of such sub-windows | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_unresolved_thrombosis; f_comp_td_unresolved_thrombosis_n_windows |
+| Multisystem late | combined set only | any viral, immunoinflammatory and endothelial indicator (no symptom proxy) | number of the three sets with an indicator, 0-3 | sub-windows that start on day 30 or later and lie inside the model's window | f_comp_td_multisystem_late |
+
+<!-- generated by scripts/make_feature_catalog.py --docs: end -->
+
+---
+
+## 4. Symptom mapping with OMOP2OBO
+
+[omop2obo.py](../src/pasc/features/omop2obo.py) reads
+`data/omop2obo/OMOP2OBO_v2.0.0_N3C_Enclave_CSV_concept_set_expression_items.csv` (see the README) and keeps the
+automatic and manual one-to-one and one-to-many mappings (`TRUSTED_CATEGORIES`); cosine-similarity mappings are
+excluded. A symptom column is 1 if a diagnosis in the acute window is mapped to its HPO term. The overrides in
+[1B](#1b-acute-symptoms) replace the mapping where it does not fit the symptom.
+
+---
+
+## 5. Rules and concept resolution
+
+### 5A. `IndicatorKind` → SQL shape
+
+Defined in [signals.py](../src/pasc/features/signals.py).
 
 | Kind | Semantics |
 |---|---|
@@ -677,7 +364,8 @@ Defined in [mech_signals_common.py](../mech_signals_common.py).
 | `MEAS_ELEVATED_OR_ANY` | `value_as_number > range_high` **or** any recorded |
 | `MEAS_PAIRED_SAME_DATE_NUMERIC` | two measurement concepts on same `measurement_date`, both numeric |
 | `MEAS_REPEAT_AT_LEAST_N` | `GROUP BY person_id HAVING COUNT(*) ≥ N` |
-| `MEAS_ELEV_EPISODES_GAP` | ≥N elevated measurements separated by ≥`gap_days` |
+| `MEAS_ELEV_EPISODES_GAP` | ≥N episodes, ≥`gap_days` apart, of results above the fixed limit `elevated_above`; `range_high` is not used, and results in other units than `allowed_units` are ignored |
+| `MEAS_PERSISTENT_POSITIVITY` | positive results without a negative in between, optionally anchored on the index date and a minimum day |
 | `MEAS_OR_OBS_ANY` | UNION of measurement + observation rows |
 | `OBS_ANY_RECORDED` | ≥1 row in `observation` |
 | `COND_ANY_RECORDED` | ≥1 row in `condition_occurrence` |
@@ -691,7 +379,7 @@ Defined in [mech_signals_common.py](../mech_signals_common.py).
 | `DRUG_EPISODES_GAP` | ≥N drug episodes with gap clustering |
 | `VISIT_SPECIALTY_NAME` | provider specialty LIKE pattern via `visit_occurrence ↔ provider` |
 
-### 8B. `ConceptSourceKind` → concept resolution
+### 5B. `ConceptSourceKind` → concept resolution
 
 | Kind | Resolution |
 |---|---|
@@ -701,7 +389,7 @@ Defined in [mech_signals_common.py](../mech_signals_common.py).
 | `NAME_PATTERN` | `UPPER(concept_name) LIKE` against `concept`, optionally filtered by `domain_id` |
 | `MIXED` | union of `DIRECT_IDS` + `LOINC_CODES` |
 
-### 8C. Source-value fallback
+### 5C. Source-value fallback
 
 In addition to concept-based lookup, `source_value_patterns` are applied as
 
@@ -712,12 +400,27 @@ OR LOWER(<domain>_source_value) LIKE '<pattern2>' ...
 
 to catch locally-coded strings that never resolve to a standard concept
 (common for in-house lab panels, brand-name drug entries, and non-OMOP-mapped
-notes).
+notes). Exclusions (`exclude_*`) apply to every record, however it was found. With `none_before_index`, only
+patients without a matching record before the index date count.
 
-### 8D. Caching
+### 5D. Caching
 
 Resolved concept ID sets are memoised in `_CONCEPT_ID_CACHE`
 (process-lifetime) to avoid repeat `concept`/`concept_ancestor` round-trips.
+
+### 5E. Several results on one day
+
+| Features | Rule for results of one person on one day |
+|---|---|
+| Last value of the 15 laboratory analytes, `f_lab_<window>_<analyte>_last`: CRP, ESR, ferritin, D-dimer, fibrinogen, albumin, LDH, creatinine, AST, ALT, troponin, NT-proBNP, lactate, platelets, INR | 1. The latest result by time of day (`measurement_datetime`). 2. If any result of that analyte on that day has no time, the times of that day are ignored. Midnight (00:00:00) counts as no time. 3. If times are ignored or equal, the result with the highest `measurement_id` |
+| `PERSISTENT_POS_SARS_COV2_STRICT`, `PERSISTENT_POS_SARS_COV2_14D`, `PERSISTENT_POS_SARS_COV2_ANY` | 1. Positive and negative results are ordered by time of day. 2. If any of them has no time (midnight counts as none), the times of that day are ignored. 3. If times are ignored or equal, the negative result comes first, so a positive result of the same day starts a new run |
+| `f_comp_td_multisystem_late` | No rule of its own; it follows the persistent-positivity indicators |
+| Blood-count features | Results of one blood count on one day are averaged; ratios are formed from these daily means |
+| Last body mass index, systolic and diastolic blood pressure | Latest date, then the highest `measurement_id` |
+| Smoking, alcohol | Latest date, then a fixed order of the record fields, then current use before former or never |
+
+The order within a day does not matter for the peak, median, abnormal count, abnormal flag and measured flag of an
+analyte, nor for the other indicators and composites.
 
 ---
 
@@ -729,9 +432,10 @@ Resolved concept ID sets are memoised in `_CONCEPT_ID_CACHE`
 | `measurement` | BMI/BP/SpO₂, serology, all numeric labs, CBC, all `MEAS_*` indicators |
 | `observation` | smoking / alcohol / vent-mode / ICU markers, all `OBS_*` indicators |
 | `drug_exposure` | Family C, vaccination, corticosteroids, antivirals, anticoagulants, all `DRUG_*` indicators |
-| `procedure_occurrence` | Family E (IMV, ECMO), biopsies, apheresis, imaging, all `PROC_*` indicators |
-| `visit_occurrence` | LOS, ICU/ED classification, specialty visits |
+| `procedure_occurrence` | Family E (ventilation, ECMO), gastrointestinal endoscopy and biopsy, apheresis |
+| `visit_occurrence` | length of stay, intensive care, visits before the index date |
 
-All window clauses use the cohort temp table `"#antony_cohort"`
-(`acute_start`, `acute_end`, `covid_index_date`) joined per-patient, so every
-feature is deterministically time-boxed.
+The clinical features use the cohort temp table `"#antony_cohort"` (`acute_start`,
+`acute_end`, `covid_index_date`). The mechanism features use `#cohort_temp`
+(`postcovid_window_start`, `postcovid_window_end`), whose end is always the end of the
+feature window.

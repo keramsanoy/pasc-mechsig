@@ -147,12 +147,29 @@ def balance_training_set(X_train, y_train, random_state=42):
     return X_train[selected], y_train[selected]
 
 
+def fit_median_imputer(X_train):
+    """
+    Median imputer fitted on ``X_train`` only; returns (imputer, imputed X_train).
+
+    SimpleImputer silently drops columns without any observed value unless
+    ``keep_empty_features`` is set, which would shift every later column against its
+    name. The number of columns is therefore checked.
+    """
+    imputer = SimpleImputer(strategy="median", keep_empty_features=True)
+    X_imp = imputer.fit_transform(X_train)
+    if X_imp.shape != X_train.shape:
+        raise AssertionError(f"imputation changed the shape {X_train.shape} -> {X_imp.shape}")
+    return imputer, X_imp
+
+
 def prevalence_filter(X_train, feature_names, min_prev=0.01, forced_features=None):
     """
-    Remove binary features present in <min_prev of training patients.
+    Remove features without any observed value and binary features present in
+    <min_prev of training patients.
 
-    Non-binary features (e.g., age, LOS) are always kept.
-    Features in *forced_features* are always kept regardless of prevalence.
+    Non-binary features (e.g., age, LOS) with at least one observed value are kept.
+    Features in *forced_features* are kept regardless of prevalence, but not if they
+    have no observed value.
 
     Returns:
         kept_indices, kept_names, n_dropped
@@ -163,6 +180,11 @@ def prevalence_filter(X_train, feature_names, min_prev=0.01, forced_features=Non
     n_dropped = 0
 
     for i, name in enumerate(feature_names):
+        # Nothing observed in the training sample: nothing to learn or impute from
+        if np.isnan(X_train[:, i]).all():
+            n_dropped += 1
+            continue
+
         # Always keep forced features
         if name in forced_set:
             kept_indices.append(i)
@@ -202,8 +224,8 @@ def boruta_select(X_train, y_train, feature_names, random_state=42,
         selected_indices, selected_names
     """
     # Impute NaNs for Boruta (it cannot handle missing values)
-    imputer = SimpleImputer(strategy="median")
-    X_imp = imputer.fit_transform(X_train).astype(np.float32)
+    _, X_imp = fit_median_imputer(X_train)
+    X_imp = X_imp.astype(np.float32)
 
     rf = RandomForestClassifier(
         n_estimators=n_estimators,
@@ -323,8 +345,7 @@ def fit_and_evaluate(X_train, y_train, X_test, y_test, model_type, seed, compute
         dict with keys best_params, best_model, y_pred_proba, auroc, auprc,
         shap_values.
     """
-    imputer = SimpleImputer(strategy="median")
-    X_train_imp = imputer.fit_transform(X_train)
+    imputer, X_train_imp = fit_median_imputer(X_train)
     X_test_imp = imputer.transform(X_test)
 
     if model_type == "LR":
@@ -434,8 +455,7 @@ def fit_and_evaluate_lgbm(X_train, y_train, X_test, y_test, seed, param_grid=Non
     param_grid = LGBM_PARAM_GRID if param_grid is None else param_grid
     y_train = np.asarray(y_train)
 
-    imputer = SimpleImputer(strategy="median")
-    X_train_imp = imputer.fit_transform(X_train)
+    imputer, X_train_imp = fit_median_imputer(X_train)
     X_test_imp = imputer.transform(X_test)
 
     def _model(params, n_estimators):
@@ -850,8 +870,7 @@ def run_cross_site_analysis(
         X_train_bal, y_train_bal = balance_training_set(X_train, y_train)
 
         # Impute
-        imputer = SimpleImputer(strategy="median")
-        X_train_imp = imputer.fit_transform(X_train_bal)
+        imputer, X_train_imp = fit_median_imputer(X_train_bal)
         X_test_imp = imputer.transform(X_test)
 
         for model_type in model_types:

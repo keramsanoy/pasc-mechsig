@@ -5,7 +5,7 @@ One row per COVID-19-positive patient (U07.1 diagnosis or positive SARS-CoV-2 te
 pasc.cohort.antony) with the PASC label (MSHS-local U09.9 proxy concepts, thesis 3.3),
 the index date, discharge date, death bucket, end of observation and observed
 follow-up, all computed against the fixed ascertainment horizon
-pasc.cohort.combined.DATA_CUTOFF (28 May 2026, the date of the extract). The
+pasc.cohort.combined.DATA_CUTOFF (28 May 2026). The
 modelling-time gates (no PASC code < 90 d, >= 365 d follow-up for controls) are
 applied later, in scripts/run_main_analysis.py.
 

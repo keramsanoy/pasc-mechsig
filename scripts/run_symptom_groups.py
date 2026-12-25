@@ -5,8 +5,8 @@ Secondary analysis S1: symptom-group models (thesis 3.11, 4.7, Table B.12, Appen
 Assigns PASC-coded patients to the five symptom groups of Liew et al. (2024)
 (cardiorespiratory, fatigue, cognitive, anxiety/depression, gastrointestinal) by
 matching condition concepts recorded between day 90 and day 540 after the index
-date against per-group OMOP ancestor concepts and concept-name patterns
-(SYMPTOM_GROUPS below = thesis Table A.4). One model per group is then
+date, but not after DATA_CUTOFF, against per-group OMOP ancestor concepts and
+concept-name patterns (SYMPTOM_GROUPS below = thesis Table A.4). One model per group is then
 fitted at w0-90 with the same pipeline, estimator and 100 seeded repeats as the
 main run, for the configurations in ACTIVE_CONFIGS; the features that define a
 group are withheld from the model that predicts it (SUBTYPE_FEATURE_BLOCKLIST).
@@ -67,8 +67,10 @@ import numpy as np
 from pasc.cohort.antony import upload_antony_cohort_temp, compute_acute_window
 from pasc.features.extended import build_combined_feature_matrix
 from pasc.modeling.pipeline import run_full_pipeline, results_to_dataframe
+from pasc.features.retired import condition_ancestor
 from pasc.features.signals import run_query, _ints_to_sql_in
-from pasc.cohort.combined import DATA_CUTOFF
+from pasc.cohort.combined import DATA_CUTOFF, label_window
+from pasc.config.window import FEATURE_MAX_DAY
 
 from pasc.features.indicators import (
     VIRAL_INDICATOR_LIST, IMMUNO_INDICATOR_LIST, ENDO_INDICATOR_LIST,
@@ -88,6 +90,7 @@ from pasc.features.enhanced import (
     ENH_IMMUNO_INDICATOR_LIST,
     ENH_ENDO_INDICATOR_LIST,
     ENH_EXPLORATORY_INDICATOR_LIST,
+    SYMPTOM_PROXY_INDICATOR_LIST,
 )
 
 print("All imports successful.")
@@ -182,7 +185,8 @@ print("Configuration:")
 print(f"  PASC_MIN_DAYS:         {PASC_MIN_DAYS}")
 print(f"  BASELINE_ACUTE_DAYS:   {BASELINE_ACUTE_DAYS}")
 print(f"  FEATURE_WINDOWS:       {FEATURE_WINDOWS}")
-print(f"  LABEL_WINDOW:          day {LABEL_WINDOW_START_DAYS}-{LABEL_WINDOW_END_DAYS}")
+print(f"  LABEL_WINDOW:          day {LABEL_WINDOW_START_DAYS}-{LABEL_WINDOW_END_DAYS}, "
+      f"at the latest {DATA_CUTOFF.date()}")
 print(f"  N_ITERATIONS:          {N_ITERATIONS}")
 print(f"  BORUTA_N_ESTIMATORS:   {BORUTA_N_ESTIMATORS}")
 print(f"  BORUTA_PERC_SWEEP:     {BORUTA_PERC_SWEEP}")
@@ -259,6 +263,7 @@ SYMPTOM_GROUPS = {
             # removed 4201758 (Target arrow) — non-standard SNOMED Physical Object, garbage match
             # removed 75580 (Chronic ulcerative proctitis) — narrow IBD subtype, not a GI symptom umbrella
         ),
+        "excluded_ids": (194696,),   # Dysmenorrhea, below abdominal pain
         "name_patterns": (
             "%DIARRHEA%", "%DIARRHOEA%", "%NAUSEA%", "%ABDOMINAL PAIN%",
             "%IRRITABLE BOWEL%", "%ALTERED BOWEL%", "%LOSS OF APPETITE%",
@@ -296,10 +301,10 @@ SUBTYPE_FEATURE_BLOCKLIST = {
         "f_sym_hpo_dyspnea",
         "f_sym_hpo_cough",
         "f_sym_hpo_chest_pain",
-        "f_ext_sym_palpitations",          # ancestors 315078 + 77670, both in the crosswalk
+        "f_ext_sym_palpitations",          # ancestor 315078 is in the crosswalk
         "f_ext_sym_tachycardia",
         "f_comor_chronic_pulm",            # COPD ancestor 255573 is in the crosswalk
-        r"re:^f_ind_enh_w\d+_\d+_viral_resp_dx_any$",
+        r"re:^f_ind_sym_w\d+_\d+_resp_dx_any$",
         r"re:^f_comp_td_post_acute_respiratory(_n_windows)?$",   # built only from resp_dx_any
     ],
     "fatigue": [
@@ -315,7 +320,7 @@ SUBTYPE_FEATURE_BLOCKLIST = {
         "f_sym_hpo_vomiting",
         "f_sym_hpo_diarrhea",
         "f_sym_hpo_abdominal_pain",
-        r"re:^f_ind_enh_w\d+_\d+_viral_gi_dx_any$",
+        r"re:^f_ind_sym_w\d+_\d+_gi_dx_any$",
         "f_comp_gi_any",
         "f_comp_gi_burden_score",
         "f_comp_gi_abdominal_pain",        # ancestor 200219 is in the crosswalk
@@ -384,7 +389,7 @@ raw_cohort["first_pacs_date"] = pd.to_datetime(raw_cohort["first_pacs_date"], er
 print(f"Loaded raw cohort: {len(raw_cohort):,} patients from {raw_cohort_path}")
 
 # --- Fixed data-cutoff enforcement (ascertainment horizon) -------------------
-# Drop future-dated index (data artifacts past the pull date) and re-cap
+# Drop future-dated index (data artifacts past the cutoff) and re-cap
 # follow-up at the cutoff (mirrors combined_cohort.build_combined_cohorts).
 n_pre_cut = len(raw_cohort)
 raw_cohort = raw_cohort[raw_cohort["covid_index_date"] <= DATA_CUTOFF].copy()
@@ -466,7 +471,11 @@ def _upload_window_cohort(cur, temp_table: str, df: pd.DataFrame) -> None:
 def _query_symptom_hits(cur, temp_table: str, symptom_groups: dict) -> dict:
     group_results = {}
     for group_name, group_def in symptom_groups.items():
+        hierarchy = condition_ancestor(cur)
         ancestor_clause = _ints_to_sql_in(group_def["ancestor_ids"])
+        excluded = group_def.get("excluded_ids", ())
+        without = (f"AND co.condition_concept_id NOT IN (SELECT descendant_concept_id FROM {hierarchy} x "
+                   f"WHERE ancestor_concept_id IN ({_ints_to_sql_in(excluded)}))") if excluded else ""
         like_clauses = " OR ".join(
             f"UPPER(cn.concept_name) LIKE '{p}'" for p in group_def["name_patterns"]
         )
@@ -476,12 +485,12 @@ def _query_symptom_hits(cur, temp_table: str, symptom_groups: dict) -> dict:
         JOIN {CDM}.condition_occurrence co
           ON co.person_id = c.person_id
          AND co.condition_start_date BETWEEN c.window_start AND c.window_end
-        LEFT JOIN {CDM}.concept_ancestor ca
+        LEFT JOIN {hierarchy} ca
           ON ca.descendant_concept_id = co.condition_concept_id
          AND ca.ancestor_concept_id IN ({ancestor_clause})
         LEFT JOIN {CDM}.concept cn
           ON cn.concept_id = co.condition_concept_id
-        WHERE ca.ancestor_concept_id IS NOT NULL
+        WHERE (ca.ancestor_concept_id IS NOT NULL {without})
            OR ({like_clauses})
         """
         print(f"  Querying {group_name}...")
@@ -498,23 +507,20 @@ def extract_subtype_labels(
     symptom_groups: dict,
     label_start_days: int = 21,
     label_end_days: int = 540,
+    data_cutoff: pd.Timestamp = DATA_CUTOFF,
 ) -> pd.DataFrame:
-    """Return per-patient label_{g} from the post-acute label window."""
+    """Return per-patient label_{g} from the post-acute label window, which ends at data_cutoff at the latest."""
     result = cohort_df[["person_id"]].copy()
     for g in symptom_groups:
         result[f"label_{g}"] = 0
 
     pasc_pos = cohort_df[cohort_df["label"] == 1][["person_id", "covid_index_date"]].copy()
-    pasc_pos["covid_index_date"] = pd.to_datetime(pasc_pos["covid_index_date"])
-    pasc_pos["window_start"] = (
-        pasc_pos["covid_index_date"] + pd.Timedelta(days=label_start_days)
-    ).dt.date
-    pasc_pos["window_end"] = (
-        pasc_pos["covid_index_date"] + pd.Timedelta(days=label_end_days)
-    ).dt.date
+    start, end = label_window(pasc_pos["covid_index_date"], label_start_days, label_end_days, data_cutoff)
+    pasc_pos["window_start"], pasc_pos["window_end"] = start.dt.date, end.dt.date
 
     if not pasc_pos.empty:
-        print(f"\n  [label window] day {label_start_days}..{label_end_days}")
+        print(f"\n  [label window] day {label_start_days}..{label_end_days}, "
+              f"at the latest {pd.Timestamp(data_cutoff).date()}")
         _upload_window_cohort(cur, "#subtype_label_cohort", pasc_pos)
         for g, hits in _query_symptom_hits(cur, "#subtype_label_cohort", symptom_groups).items():
             result.loc[result["person_id"].isin(hits), f"label_{g}"] = 1
@@ -654,7 +660,8 @@ if REEXTRACT_FEATURES:
         filtered_cohort = filter_cohort_for_window(raw_cohort, we)
 
         window_cohort = filtered_cohort.copy()
-        window_cohort = compute_acute_window(window_cohort, acute_days=we)
+        window_cohort = compute_acute_window(window_cohort, acute_days=we, window_start=ws,
+                                             max_end_day=FEATURE_MAX_DAY)
         upload_antony_cohort_temp(cur, window_cohort)
 
         window_baseline_df, window_baseline_families = build_combined_feature_matrix(
@@ -678,9 +685,10 @@ if REEXTRACT_FEATURES:
         enh_immuno_df = extract_binary_signals_for_window(cur, wdf, ENH_IMMUNO_INDICATOR_LIST, "enh_immuno", wl)
         enh_endo_df = extract_binary_signals_for_window(cur, wdf, ENH_ENDO_INDICATOR_LIST, "enh_endo", wl)
         enh_expl_df = extract_binary_signals_for_window(cur, wdf, ENH_EXPLORATORY_INDICATOR_LIST, "expl", wl)
+        sym_df = extract_binary_signals_for_window(cur, wdf, SYMPTOM_PROXY_INDICATOR_LIST, "sym", wl)
 
         combined_binary = viral_df.copy()
-        for df in [immuno_df, endo_df, enh_viral_df, enh_immuno_df, enh_endo_df, enh_expl_df]:
+        for df in [immuno_df, endo_df, enh_viral_df, enh_immuno_df, enh_endo_df, enh_expl_df, sym_df]:
             combined_binary = combined_binary.merge(df, on="person_id", how="outer")
         windowed_binary[wl] = combined_binary
 
@@ -708,6 +716,7 @@ if REEXTRACT_FEATURES:
             "windowed_cbc": windowed_cbc,
             "composite_df": composite_df,
             "filtered_cohort": filtered_cohort,
+            "window_start_days": ws,
             "window_end_days": we,
         }
         print(f"\n  Feature extraction components ready for {wl}.")
@@ -729,6 +738,7 @@ if REEXTRACT_FEATURES:
                 cohort_df=adata["filtered_cohort"],
                 post_acute_days=30,
                 max_window_end_day=adata["window_end_days"],
+                min_window_start_day=adata["window_start_days"],
             )
 
             feature_df, feature_families = assemble_enhanced_feature_matrix(
@@ -791,6 +801,7 @@ else:
             "feature_df": feature_df,
             "feature_families": feature_families,
             "model_configs": model_configs,
+            "window_start_days": ws,
             "window_end_days": we,
         }
         print(f"  Active configs for {wl}: {list(model_configs.keys())}")

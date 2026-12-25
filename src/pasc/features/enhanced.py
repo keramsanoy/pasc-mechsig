@@ -6,10 +6,8 @@ Extends the existing binary indicator framework with:
   2. Numeric/trajectory lab features (peak, median, last, abnormal count, slope)
   3. CBC-derived inflammatory indices (NLR, PLR, SII)
   4. Composite features (complement+coag, organ-injury, GI-persistence)
-  5. Enhanced indicator enums (upgraded viral, immuno, endo + exploratory)
-
-Does NOT modify any existing modules.  Imports from mech_signals_common and
-indicator_definitions for reuse.
+  5. Enhanced indicator enums (viral, immuno, endo, exploratory) and the
+     symptom proxies, which belong to no mechanism set
 
 Usage (from scripts/run_main_analysis.py):
     from pasc.features.enhanced import (
@@ -25,6 +23,7 @@ Usage (from scripts/run_main_analysis.py):
         ENH_IMMUNO_INDICATOR_LIST,
         ENH_ENDO_INDICATOR_LIST,
         ENH_EXPLORATORY_INDICATOR_LIST,
+        SYMPTOM_PROXY_INDICATOR_LIST,
         MECH_WINDOWS,
     )
 """
@@ -34,7 +33,7 @@ from __future__ import annotations
 import pandas as pd
 import numpy as np
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Sequence, Dict, List, Tuple
 
@@ -49,6 +48,9 @@ from pasc.features.signals import (
     resolve_concept_ids,
     _ints_to_sql_in,
 )
+from pasc.features.antony import RHEUMATIC_ANCESTOR_IDS
+from pasc.features.indicators import LOCAL_DRUG_FORMS
+from pasc.features.retired import condition_ancestor
 
 # =============================================================================
 # CONSTANTS
@@ -61,7 +63,7 @@ MECH_WINDOWS = [(0, 30), (31, 90), (91, 180)]
 
 # PASC-directed temporal shortlist from the exploratory prevalence / persistence analysis.
 DEFAULT_TEMPORAL_BINARY_FEATURES = (
-    "f_ind_enh_viral_resp_dx_any",
+    "f_ind_sym_resp_dx_any",
     # v2 purification moved CRP/ESR/D-dimer elevation into the numeric-lab stream;
     # point at the f_lab_*_abnormal_any base names (was: elev_crp / elev_esr /
     # coag_activation_any / coag_ddimer_elev_proxy binary indicators, now removed).
@@ -69,7 +71,7 @@ DEFAULT_TEMPORAL_BINARY_FEATURES = (
     "f_lab_esr_abnormal_any",
     "f_lab_ddimer_abnormal_any",
     "f_ind_endo_repeated_ddimer_testing",
-    "f_ind_enh_viral_gi_dx_any",
+    "f_ind_sym_gi_dx_any",
     # complement now via C3/C4 ordered (was: f_ind_endo_complement_activity, removed)
     "f_ind_enh_immuno_complement_c3_ordered",
     "f_ind_enh_immuno_complement_c4_ordered",
@@ -352,13 +354,16 @@ def make_window_cohort(
 
     Returns
     -------
-    DataFrame with columns person_id, postcovid_window_start, postcovid_window_end
+    DataFrame with columns person_id, covid_index_date, postcovid_window_start,
+    postcovid_window_end.  The index date is needed by the indicators that count
+    only patients without an earlier record ("new" diagnoses and drugs).
     """
     df = cohort_df[["person_id", "covid_index_date"]].drop_duplicates(subset=["person_id"]).copy()
     idx = pd.to_datetime(df["covid_index_date"])
     df["postcovid_window_start"] = (idx + pd.Timedelta(days=start_days)).dt.date
     df["postcovid_window_end"] = (idx + pd.Timedelta(days=end_days)).dt.date
-    return df[["person_id", "postcovid_window_start", "postcovid_window_end"]]
+    df["covid_index_date"] = idx.dt.date
+    return df[["person_id", "covid_index_date", "postcovid_window_start", "postcovid_window_end"]]
 
 
 def _parse_window_label(win_label: str) -> Optional[Tuple[int, int]]:
@@ -501,56 +506,234 @@ def compute_cross_window_summaries(
 # 2.  NUMERIC LAB EXTRACTION
 # =============================================================================
 
+# --- Units -----------------------------------------------------------------
+# Every result is converted to the unit of Supplementary Table S8 with an exact
+# factor.  Three cases:
+#   verified unit     listed in ``units``: this unit was checked against the data
+#                     (percentiles and reference limits fit), values are kept as is
+#   other known unit  listed in ``other_units``: converted with the factor there and
+#                     kept only if the converted value lies in ``plausible``
+#   no unit           kept only if the value lies in ``plausible``
+# Results with any other unit are dropped.  The number of dropped results is printed.
+
+# Cell counts in 10^3/uL.  "/mm" and "x10" are truncated spellings of 10^3/mm3 and
+# x10(3)/uL in the source system: the values under these units are in 10^3/uL.
+COUNT_UNITS = ("k/ul", "x103/ul", "x10e3/ul", "thous/ul", "x10", "/mm")
+COUNT_OTHER_UNITS = {
+    "k/mm3": 1.0, "k/cumm": 1.0, "th/ul": 1.0, "thousand/ul": 1.0, "10*3/ul": 1.0,
+    "10^3/ul": 1.0, "x10^3/ul": 1.0, "x10*3/ul": 1.0, "10e3/ul": 1.0, "x10(3)/ul": 1.0,
+    "10*9/l": 1.0, "10^9/l": 1.0, "x10^9/l": 1.0, "x10e9/l": 1.0,
+    "/ul": 0.001, "cells/ul": 0.001, "/mm3": 0.001, "cells/mm3": 0.001, "/cumm": 0.001,
+}
+ENZYME_UNITS = ("u/l", "iu/l")
+ENZYME_OTHER_UNITS = {"units/l": 1.0, "unit/l": 1.0}
+
+
+def normalize_unit(unit) -> str:
+    """Lower case, no spaces, 'u' for micro, 'ul' for 'mcl'; '' when there is no unit."""
+    if unit is None or (isinstance(unit, float) and np.isnan(unit)):
+        return ""
+    u = re.sub(r"\s+", "", str(unit)).lower()
+    u = u.replace("\u00b5", "u").replace("\u03bc", "u").replace("mcl", "ul").replace("mcg", "ug")
+    return "" if u in {"none", "nan", "null", "n/a", "na", "nounits", "nounit"} else u
+
+
+@dataclass(frozen=True)
+class LabAssay:
+    """One assay of an analyte: which rows it covers and how its units are read."""
+    loinc_codes: Tuple[str, ...]
+    units: Tuple[str, ...]                                  # verified units, factor 1
+    plausible: Tuple[float, float]                          # range in the target unit
+    other_units: Dict[str, float] = field(default_factory=dict)
+    unmapped_source_patterns: Tuple[str, ...] = ()          # rows without a concept (concept 0)
+    upper_limit: float = 1.0                                # results are divided by this
+
+
 @dataclass(frozen=True)
 class NumericLabSpec:
     """Specification for a numeric lab feature."""
     lab_name: str
-    loinc_codes: Tuple[str, ...]
-    direct_concept_ids: Tuple[int, ...] = ()
+    assays: Tuple[LabAssay, ...]
     normal_high: Optional[float] = None   # value > this is abnormal-high
     normal_low: Optional[float] = None    # value < this is abnormal-low
     unit_hint: str = ""
 
+    @property
+    def loinc_codes(self) -> Tuple[str, ...]:
+        return tuple(code for a in self.assays for code in a.loinc_codes)
 
-# Priority numeric labs with literature-based normal ranges
+
+def _lab(name, loinc_codes, units, plausible, other_units=None, **kwargs) -> NumericLabSpec:
+    """Analyte with a single assay."""
+    return NumericLabSpec(name, (LabAssay(tuple(loinc_codes), tuple(units), plausible, other_units or {}),), **kwargs)
+
+
+# Numeric labs with the units and limits of Supplementary Table S8
 NUMERIC_LAB_SPECS = {
-    "crp": NumericLabSpec("crp", ("1988-5", "30522-7", "71426-1"), normal_high=10.0, unit_hint="mg/L"),
-    "esr": NumericLabSpec("esr", ("30341-2", "18184-2"), normal_high=20.0, unit_hint="mm/hr"),
-    "ferritin": NumericLabSpec("ferritin", ("2276-4",), normal_high=300.0, unit_hint="ng/mL"),
-    "ddimer": NumericLabSpec("ddimer", ("48065-7", "48066-5", "48067-3", "71427-9"), normal_high=0.5, unit_hint="ug/mL FEU"),
-    "fibrinogen": NumericLabSpec("fibrinogen", ("3255-7",), normal_high=400.0, unit_hint="mg/dL"),
-    "albumin": NumericLabSpec("albumin", ("1751-7",), normal_low=3.5, unit_hint="g/dL"),
-    "ldh": NumericLabSpec("ldh", ("2532-0", "14805-6"), normal_high=250.0, unit_hint="U/L"),
-    "creatinine": NumericLabSpec("creatinine", ("2160-0",), normal_high=1.2, unit_hint="mg/dL"),
-    "ast": NumericLabSpec("ast", ("1920-8",), direct_concept_ids=(4189605,), normal_high=40.0, unit_hint="U/L"),
-    "alt": NumericLabSpec("alt", ("1742-6",), direct_concept_ids=(4189605,), normal_high=40.0, unit_hint="U/L"),
-    "troponin": NumericLabSpec("troponin", ("6598-7", "10839-9", "49563-0", "89579-7"), normal_high=0.04, unit_hint="ng/mL"),
-    "nt_probnp": NumericLabSpec("nt_probnp", ("33762-6", "83107-3"), normal_high=125.0, unit_hint="pg/mL"),
-    "lactate": NumericLabSpec("lactate", ("2524-7",), normal_high=2.0, unit_hint="mmol/L"),
-    "platelets": NumericLabSpec("platelets", ("777-3", "26515-7"), normal_high=400.0, normal_low=150.0, unit_hint="10^3/uL"),
-    "pt_inr": NumericLabSpec("pt_inr", ("34714-6", "6301-6"), normal_high=1.1, unit_hint="INR"),
-    # REMOVED: 0% numeric extraction — LOINC 3173-2 doesn't map to value_as_number rows
-    # Binary indicator (aptt_ordered) works via concept-based query; numeric values absent.
-    # "aptt": NumericLabSpec("aptt", ("3173-2",), normal_high=35.0, unit_hint="sec"),
+    "crp": _lab("crp", ("1988-5", "30522-7", "71426-1"), ("mg/l",), (0, 1000),
+                {"mg/dl": 10.0, "ug/ml": 1.0}, normal_high=10.0, unit_hint="mg/L"),
+    "esr": _lab("esr", ("30341-2", "18184-2", "4537-7"), ("mm/hr", "mm"), (0, 200),
+                {"mm/h": 1.0, "mm/1hr": 1.0, "mm/1h": 1.0}, normal_high=20.0, unit_hint="mm/hr"),
+    "ferritin": _lab("ferritin", ("2276-4",), ("ng/ml",), (0, 200000),
+                     {"ug/l": 1.0}, normal_high=300.0, unit_hint="ng/mL"),
+    # All codes are defined as fibrinogen equivalent units (FEU)
+    "ddimer": _lab("ddimer", ("48065-7", "48066-5", "48067-3", "71427-9"), ("ug/mlfeu", "mg/lfeu"), (0, 200),
+                   {"ng/mlfeu": 0.001, "ug/lfeu": 0.001}, normal_high=0.5, unit_hint="ug/mL FEU"),
+    "fibrinogen": _lab("fibrinogen", ("3255-7",), ("mg/dl",), (10, 3000),
+                       {"g/l": 100.0}, normal_high=400.0, unit_hint="mg/dL"),
+    "albumin": _lab("albumin", ("1751-7",), ("g/dl",), (0.3, 8),
+                    {"g/l": 0.1}, normal_low=3.5, unit_hint="g/dL"),
+    "ldh": _lab("ldh", ("2532-0", "14805-6", "14804-9"), ENZYME_UNITS, (10, 50000),
+                ENZYME_OTHER_UNITS, normal_high=250.0, unit_hint="U/L"),
+    "creatinine": _lab("creatinine", ("2160-0",), ("mg/dl",), (0.05, 50),
+                       {"umol/l": 1 / 88.4}, normal_high=1.2, unit_hint="mg/dL"),
+    "ast": _lab("ast", ("1920-8",), ENZYME_UNITS, (1, 50000),
+                ENZYME_OTHER_UNITS, normal_high=40.0, unit_hint="U/L"),
+    "alt": _lab("alt", ("1742-6",), ENZYME_UNITS, (1, 50000),
+                ENZYME_OTHER_UNITS, normal_high=40.0, unit_hint="U/L"),
+    # Troponin results are ratios to the upper limit of the assay, because the
+    # conventional (ng/mL) and high-sensitivity (ng/L) assays are not on one scale.
+    "troponin": NumericLabSpec("troponin", (
+        LabAssay(("6598-7", "10839-9", "49563-0"), ("ng/ml",), (0, 1000),
+                 {"ug/l": 1.0, "ng/l": 0.001, "pg/ml": 0.001}, upper_limit=0.04),
+        LabAssay(("89579-7",), ("ng/l",), (0, 1000000),
+                 {"pg/ml": 1.0, "ng/ml": 1000.0},
+                 unmapped_source_patterns=("%hs%tropon%",), upper_limit=14.0),
+    ), normal_high=1.0, unit_hint="ratio to the upper limit of the assay"),
+    "nt_probnp": _lab("nt_probnp", ("33762-6", "83107-3"), ("pg/ml",), (0, 1000000),
+                      {"ng/l": 1.0}, normal_high=125.0, unit_hint="pg/mL"),
+    "lactate": _lab("lactate", ("2524-7", "2519-7", "2518-9", "32693-4"), ("mmol/l",), (0, 50),
+                    {"meq/l": 1.0}, normal_high=2.0, unit_hint="mmol/L"),
+    "platelets": _lab("platelets", ("777-3", "26515-7"), COUNT_UNITS, (0, 5000),
+                      COUNT_OTHER_UNITS, normal_high=400.0, normal_low=150.0, unit_hint="10^3/uL"),
+    # INR has no unit
+    "pt_inr": _lab("pt_inr", ("34714-6", "6301-6"), (), (0.5, 50),
+                   {"ratio": 1.0, "inr": 1.0}, normal_high=1.1, unit_hint="INR"),
 }
 
 # CBC components needed for derived indices
 CBC_SPECS = {
-    "neutrophils_abs": NumericLabSpec("neutrophils_abs", ("751-8", "26499-4"), unit_hint="10^3/uL"),
-    "lymphocytes_abs": NumericLabSpec("lymphocytes_abs", ("731-0", "26474-7"), unit_hint="10^3/uL"),
-    "monocytes_abs": NumericLabSpec("monocytes_abs", ("742-7", "26484-6"), unit_hint="10^3/uL"),
-    "eosinophils_abs": NumericLabSpec("eosinophils_abs", ("711-2", "26449-9"), unit_hint="10^3/uL"),
-    "rdw": NumericLabSpec("rdw", ("788-0", "30385-9"), normal_high=14.5, unit_hint="%"),
+    "neutrophils_abs": _lab("neutrophils_abs", ("751-8", "26499-4"), COUNT_UNITS, (0, 100),
+                            COUNT_OTHER_UNITS, unit_hint="10^3/uL"),
+    "lymphocytes_abs": _lab("lymphocytes_abs", ("731-0", "26474-7"), COUNT_UNITS, (0, 100),
+                            COUNT_OTHER_UNITS, unit_hint="10^3/uL"),
+    "monocytes_abs": _lab("monocytes_abs", ("742-7", "26484-6"), COUNT_UNITS, (0, 100),
+                          COUNT_OTHER_UNITS, unit_hint="10^3/uL"),
+    "eosinophils_abs": _lab("eosinophils_abs", ("711-2", "26449-9"), COUNT_UNITS, (0, 100),
+                            COUNT_OTHER_UNITS, unit_hint="10^3/uL"),
+    "rdw": _lab("rdw", ("788-0", "30385-9"), ("%",), (5, 60), normal_high=14.5, unit_hint="%"),
 }
 
 
-def _resolve_lab_concept_ids(cur, spec: NumericLabSpec) -> List[int]:
-    """Resolve LOINC codes + direct IDs into a list of concept_ids."""
-    ids = list(spec.direct_concept_ids)
-    if spec.loinc_codes:
-        cs = ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=spec.loinc_codes)
-        ids.extend(resolve_concept_ids(cur, cs))
-    return list(set(ids))
+def _resolve_lab_concept_ids(cur, spec) -> List[int]:
+    """Resolve the LOINC codes of an analyte or of one assay into concept_ids."""
+    cs = ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=spec.loinc_codes)
+    return sorted(set(resolve_concept_ids(cur, cs)))
+
+
+def convert_lab_units(raw: pd.DataFrame, assays: Dict[int, LabAssay], label: str = "") -> pd.DataFrame:
+    """Convert ``value_num`` to the target unit and drop results that cannot be read.
+
+    ``raw`` needs the columns assay_id, value_num and unit; ``assays`` maps assay_id to
+    its LabAssay.  The rules are described above ``COUNT_UNITS``.  The row order is kept.
+    """
+    raw = raw.copy()
+    raw["value_num"] = pd.to_numeric(raw["value_num"], errors="coerce")
+    raw = raw[raw["value_num"].notna() & raw["assay_id"].notna()].copy()
+    if raw.empty:
+        return raw
+    raw["assay_id"] = raw["assay_id"].astype(int)
+    spellings = {u: normalize_unit(u) for u in raw["unit"].unique()}
+    unit = raw["unit"].map(spellings).fillna("")
+
+    keep = pd.Series(False, index=raw.index)
+    value = raw["value_num"].astype(float).copy()
+    for (assay_id, u), idx in raw.groupby([raw["assay_id"], unit], sort=False).groups.items():
+        assay = assays[assay_id]
+        if u in assay.units:
+            keep.loc[idx] = True
+            continue
+        if u and u not in assay.other_units:
+            continue                                        # unknown unit
+        converted = value.loc[idx] * assay.other_units.get(u, 1.0)
+        low, high = assay.plausible
+        value.loc[idx] = converted
+        keep.loc[idx] = converted.between(low, high)
+    for assay_id, assay in assays.items():
+        if assay.upper_limit != 1.0:
+            rows = raw["assay_id"] == assay_id
+            value.loc[rows] = value.loc[rows] / assay.upper_limit
+
+    raw["value_num"] = value
+    n_dropped = int((~keep).sum())
+    shown = "<11" if 0 < n_dropped < 11 else f"{n_dropped:,}"
+    print(f"  {label}Results dropped because the unit is unknown or the value does not fit: "
+          f"{shown} of {len(raw):,}")
+    return raw[keep]
+
+
+def _sort_by_time(raw: pd.DataFrame) -> pd.DataFrame:
+    """Order results by date, time of day and record number, so that the row order of the database does not matter.
+
+    The time is ignored on days on which a result of the same analyte has none (midnight means not recorded).
+    """
+    raw = raw.copy()
+    raw["measurement_date"] = pd.to_datetime(raw["measurement_date"])
+    time = pd.to_datetime(raw["measurement_datetime"])
+    time = time - time.dt.normalize()
+    has_time = time > pd.Timedelta(0)
+    day = [raw["person_id"], raw["lab_name"], raw["measurement_date"]]
+    raw["_time"] = time.where(has_time.groupby(day).transform("all"), pd.Timedelta(0))
+    return (raw.sort_values(["person_id", "measurement_date", "_time", "measurement_id"], ignore_index=True)
+            .drop(columns=["_time", "measurement_datetime", "measurement_id"]))
+
+
+def _fetch_lab_rows(cur, specs: Dict[str, NumericLabSpec], label: str) -> pd.DataFrame:
+    """Results in #cohort_temp's window as person_id, lab_name, measurement_date, value_num
+    (converted to the target unit), in the order of `_sort_by_time`."""
+    assays: Dict[int, LabAssay] = {}
+    assay_lab: Dict[int, str] = {}
+    whens, wheres, all_ids = [], [], []
+    for lab_name, spec in specs.items():
+        n_ids = 0
+        for assay in spec.assays:
+            assay_id = len(assays) + 1
+            assays[assay_id], assay_lab[assay_id] = assay, lab_name
+            ids = _resolve_lab_concept_ids(cur, assay)
+            n_ids += len(ids)
+            if ids:
+                all_ids.extend(ids)
+                whens.append(f"WHEN m.measurement_concept_id IN ({_ints_to_sql_in(ids)}) THEN {assay_id}")
+            for pattern in assay.unmapped_source_patterns:
+                cond = ("(COALESCE(m.measurement_concept_id, 0) = 0 "
+                        f"AND LOWER(m.measurement_source_value) LIKE '{pattern}')")
+                whens.append(f"WHEN {cond} THEN {assay_id}")
+                wheres.append(cond)
+        if n_ids == 0:
+            raise ValueError(f"No concept found for laboratory analyte '{lab_name}' ({spec.loinc_codes})")
+    wheres.append(f"m.measurement_concept_id IN ({_ints_to_sql_in(sorted(set(all_ids)))})")
+
+    sql = f"""
+    SELECT
+        m.person_id,
+        CASE {' '.join(whens)} END AS assay_id,
+        CAST(m.value_as_number AS DOUBLE) AS value_num,
+        m.measurement_date,
+        m.measurement_datetime,
+        m.measurement_id,
+        m.unit_source_value AS unit
+    FROM {CDM}.measurement m
+    JOIN #cohort_temp c ON c.person_id = m.person_id
+    WHERE m.measurement_date BETWEEN c.postcovid_window_start AND c.postcovid_window_end
+      AND ({' OR '.join(wheres)})
+      AND m.value_as_number IS NOT NULL
+    """
+    raw = run_query(cur, sql)
+    raw.columns = [c.lower() for c in raw.columns]
+    raw = convert_lab_units(raw, assays, label)
+    raw["lab_name"] = raw["assay_id"].map(assay_lab)
+    raw["person_id"] = raw["person_id"].astype("int64")
+    return _sort_by_time(raw)
 
 
 def extract_numeric_labs(
@@ -562,7 +745,8 @@ def extract_numeric_labs(
     """
     Extract numeric lab values for a specific temporal window.
 
-    Fetches raw measurement values, then aggregates per person:
+    Fetches the results, converts them to the unit of Table S8 (troponin: ratio to the
+    upper limit of the assay), then aggregates per person:
       - peak, median, last, abnormal_count, abnormal_any, measured (binary)
 
     Parameters
@@ -579,42 +763,8 @@ def extract_numeric_labs(
     # Upload window cohort to temp table
     prepare_temp_cohort(cur, cohort_df)
 
-    # Resolve all concept IDs up front
-    lab_concept_map = {}  # concept_id -> lab_name
-    for lab_name, spec in lab_specs.items():
-        cids = _resolve_lab_concept_ids(cur, spec)
-        for cid in cids:
-            lab_concept_map[cid] = lab_name
-
-    if not lab_concept_map:
-        print(f"  [{win_label}] No lab concepts resolved — returning empty")
-        result = cohort_df[["person_id"]].drop_duplicates().copy()
-        return result
-
-    all_cids = list(lab_concept_map.keys())
-
-    # Build CASE expression mapping concept_id -> lab_name
-    case_parts = []
-    for cid, lab_name in lab_concept_map.items():
-        case_parts.append(f"WHEN m.measurement_concept_id = {cid} THEN '{lab_name}'")
-    case_expr = "CASE " + " ".join(case_parts) + " END"
-
-    sql = f"""
-    SELECT
-        m.person_id,
-        {case_expr} AS lab_name,
-        CAST(m.value_as_number AS DOUBLE) AS value_num,
-        m.measurement_date,
-        m.range_high
-    FROM {CDM}.measurement m
-    JOIN #cohort_temp c ON c.person_id = m.person_id
-    WHERE m.measurement_date BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-      AND m.measurement_concept_id IN ({_ints_to_sql_in(all_cids)})
-      AND m.value_as_number IS NOT NULL
-    """
-    print(f"  [{win_label}] Fetching numeric labs ({len(lab_specs)} types, {len(all_cids)} concepts)...")
-    raw = run_query(cur, sql)
-    raw.columns = [c.lower() for c in raw.columns]
+    print(f"  [{win_label}] Fetching numeric labs ({len(lab_specs)} types)...")
+    raw = _fetch_lab_rows(cur, lab_specs, f"[{win_label}] ")
 
     # Initialise result
     pids = cohort_df[["person_id"]].drop_duplicates().copy()
@@ -625,10 +775,6 @@ def extract_numeric_labs(
         for lab_name in lab_specs:
             pids[f"f_lab_{win_label}_{lab_name}_measured"] = 0
         return pids
-
-    raw["person_id"] = raw["person_id"].astype("int64")
-    raw["value_num"] = pd.to_numeric(raw["value_num"], errors="coerce")
-    raw = raw.dropna(subset=["value_num", "lab_name"])
 
     # Aggregate per (person, lab)
     for lab_name, spec in lab_specs.items():
@@ -656,9 +802,8 @@ def extract_numeric_labs(
         ).reset_index()
         agg = agg.rename(columns={"peak": f"{prefix}_peak", "median": f"{prefix}_median"})
 
-        # Last value (most recent measurement)
-        sub_sorted = sub.sort_values(["person_id", "measurement_date"])
-        last_val = sub_sorted.groupby("person_id")["value_num"].last().reset_index()
+        # Last value (the rows are in order of time, see _sort_by_time)
+        last_val = sub.groupby("person_id")["value_num"].last().reset_index()
         last_val = last_val.rename(columns={"value_num": f"{prefix}_last"})
 
         # Abnormal counts
@@ -746,46 +891,17 @@ def extract_cbc_indices(
 
     Returns per-person: peak, median for each index, plus persistent-high flags.
     """
-    # Resolve CBC concept IDs
-    neut_ids = _resolve_lab_concept_ids(cur, CBC_SPECS["neutrophils_abs"])
-    lymph_ids = _resolve_lab_concept_ids(cur, CBC_SPECS["lymphocytes_abs"])
-    mono_ids = _resolve_lab_concept_ids(cur, CBC_SPECS["monocytes_abs"])
-    eos_ids = _resolve_lab_concept_ids(cur, CBC_SPECS["eosinophils_abs"])
-    plt_ids = _resolve_lab_concept_ids(cur, NUMERIC_LAB_SPECS["platelets"])
-    rdw_ids = _resolve_lab_concept_ids(cur, CBC_SPECS["rdw"])
-
-    all_ids = neut_ids + lymph_ids + mono_ids + eos_ids + plt_ids + rdw_ids
-    if not all_ids:
-        print(f"  [{win_label}] No CBC concepts resolved")
-        return cohort_df[["person_id"]].drop_duplicates().copy()
-
-    # Build lab mapping
-    id_to_lab = {}
-    for ids, lab in ((neut_ids, "neut"), (lymph_ids, "lymph"), (mono_ids, "mono"),
-                     (eos_ids, "eos"), (plt_ids, "plt"), (rdw_ids, "rdw")):
-        for cid in ids:
-            id_to_lab[cid] = lab
-
-    case_parts = [f"WHEN m.measurement_concept_id = {cid} THEN '{lab}'" for cid, lab in id_to_lab.items()]
-    case_expr = "CASE " + " ".join(case_parts) + " END"
-
+    components = {
+        "neut": CBC_SPECS["neutrophils_abs"],
+        "lymph": CBC_SPECS["lymphocytes_abs"],
+        "mono": CBC_SPECS["monocytes_abs"],
+        "eos": CBC_SPECS["eosinophils_abs"],
+        "plt": NUMERIC_LAB_SPECS["platelets"],
+        "rdw": CBC_SPECS["rdw"],
+    }
     prepare_temp_cohort(cur, cohort_df)
-
-    sql = f"""
-    SELECT
-        m.person_id,
-        {case_expr} AS component,
-        CAST(m.value_as_number AS DOUBLE) AS value_num,
-        m.measurement_date
-    FROM {CDM}.measurement m
-    JOIN #cohort_temp c ON c.person_id = m.person_id
-    WHERE m.measurement_date BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-      AND m.measurement_concept_id IN ({_ints_to_sql_in(all_ids)})
-      AND m.value_as_number IS NOT NULL
-    """
     print(f"  [{win_label}] Fetching CBC components...")
-    raw = run_query(cur, sql)
-    raw.columns = [c.lower() for c in raw.columns]
+    raw = _fetch_lab_rows(cur, components, f"[{win_label}] ").rename(columns={"lab_name": "component"})
 
     pids = cohort_df[["person_id"]].drop_duplicates().copy()
     pids["person_id"] = pids["person_id"].astype("int64")
@@ -794,9 +910,6 @@ def extract_cbc_indices(
         print(f"  [{win_label}] No CBC data found")
         return pids
 
-    raw["person_id"] = raw["person_id"].astype("int64")
-    raw["value_num"] = pd.to_numeric(raw["value_num"], errors="coerce")
-    raw = raw.dropna(subset=["value_num", "component"])
     raw["measurement_date"] = pd.to_datetime(raw["measurement_date"])
 
     # Pivot to wide per (person_id, date)
@@ -877,7 +990,7 @@ def extract_cbc_indices(
         # Continuous lymphocyte dynamics: delta (last-first) and OLS slope.
         # These replace reliance on the binary persistent_lymphopenia flag by
         # giving the model a continuous trajectory signal. Requires ≥2 measurements
-        # on distinct days; otherwise 0 (with missing indicator added at assembly).
+        # on distinct days; otherwise missing (imputed inside the training data).
         lymph_rows = pivoted.dropna(subset=["lymph"])[
             ["person_id", "measurement_date", "lymph"]
         ].sort_values(["person_id", "measurement_date"])
@@ -952,158 +1065,6 @@ def extract_cbc_indices(
     n_cols = len([c for c in pids.columns if c.startswith("f_cbc_")])
     print(f"  [{win_label}] CBC indices extracted: {n_cols} columns")
     return pids
-
-
-# =============================================================================
-# 3B. DERIVED IMMUNOLOGICAL SIGNALS: Impaired Seroconversion
-# =============================================================================
-
-def extract_impaired_seroconversion(
-    cur,
-    cohort_df: pd.DataFrame,
-    win_label: str,
-) -> pd.DataFrame:
-    """
-    Extract impaired seroconversion indicator (mechsig_immuno).
-
-    Logic: Patient has documented COVID diagnosis OR any COVID vaccine exposure,
-    AND has any serology measurement showing negative result AFTER the exposure,
-    AND has NO serology measurement showing positive result ever (within window).
-
-    This flags failure to mount a detectable antibody response despite documented
-    exposure — a direct immunodeficiency signal.
-
-    Returns:
-        DataFrame with person_id + f_ind_enh_immuno_<win_label>_impaired_seroconversion
-    """
-    # LOINC codes for SARS-CoV-2 serology (same as baseline_ext extraction)
-    loinc_codes = ",".join(f"'{lc}'" for lc in [
-        "94661-6",   # SARS-CoV-2 IgG+IgM primary
-        "94563-4",   # SARS-CoV-2 IgG
-        "94769-7",   # quantitative total
-        "94505-5",   # quantitative IgG
-        "94762-2",   # secondary
-        "94564-2",   # IgM
-    ])
-
-    # Positive/negative interpretation concept IDs (from OMOP value_as_concept_id)
-    pos_ids = ",".join(str(x) for x in [45884084])  # "Positive"
-    neg_ids = ",".join(str(x) for x in [45877985])  # "Negative"
-
-    sql = f"""
-    WITH window_cohort AS (
-        SELECT
-            person_id,
-            postcovid_window_start,
-            postcovid_window_end
-        FROM #cohort_temp
-    ),
-
-    covid_exposure AS (
-        SELECT DISTINCT
-            wc.person_id,
-            MIN(co.condition_start_date) AS covid_date
-        FROM window_cohort wc
-        JOIN {CDM}.condition_occurrence co
-          ON co.person_id = wc.person_id
-         AND co.condition_start_date <= wc.postcovid_window_end
-         AND co.condition_concept_id = 37311061  -- COVID-19 diagnosis
-        GROUP BY wc.person_id
-
-        UNION ALL
-
-        SELECT DISTINCT
-            wc.person_id,
-            MIN(de.drug_exposure_start_date) AS covid_date
-        FROM window_cohort wc
-        JOIN {CDM}.drug_exposure de
-          ON de.person_id = wc.person_id
-         AND de.drug_exposure_start_date <= wc.postcovid_window_end
-        JOIN {CDM}.concept c
-          ON c.concept_id = de.drug_concept_id
-         AND UPPER(c.concept_name) LIKE '%COVID%VACCIN%'
-        GROUP BY wc.person_id
-    ),
-
-    covid_exposed AS (
-        SELECT DISTINCT person_id, MIN(covid_date) AS first_exposure_date
-        FROM covid_exposure
-        GROUP BY person_id
-    ),
-
-    serology_tests AS (
-        SELECT
-            wc.person_id,
-            m.measurement_date,
-            CASE
-                WHEN m.value_as_concept_id IN ({pos_ids}) THEN 1
-                WHEN m.value_as_concept_id IN ({neg_ids}) THEN 0
-                ELSE -1
-            END AS interp_positive
-        FROM window_cohort wc
-        JOIN {CDM}.measurement m
-          ON m.person_id = wc.person_id
-         AND m.measurement_date BETWEEN wc.postcovid_window_start AND wc.postcovid_window_end
-        JOIN {CDM}.concept cm
-          ON cm.concept_id = m.measurement_concept_id
-         AND UPPER(cm.concept_code) IN ({loinc_codes})
-        WHERE m.value_as_concept_id IS NOT NULL OR m.value_as_number IS NOT NULL
-    ),
-
-    ever_positive AS (
-        SELECT DISTINCT person_id, 1 AS has_positive
-        FROM serology_tests
-        WHERE interp_positive = 1
-    ),
-
-    ever_negative_after_exposure AS (
-        SELECT DISTINCT
-            ce.person_id,
-            1 AS has_negative_after
-        FROM covid_exposed ce
-        JOIN serology_tests st
-          ON st.person_id = ce.person_id
-         AND st.measurement_date >= ce.first_exposure_date
-         AND st.interp_positive = 0
-    ),
-
-    agg AS (
-        SELECT
-            ce.person_id,
-            CASE
-                WHEN ep.has_positive IS NOT NULL THEN 0
-                WHEN ena.has_negative_after IS NOT NULL AND ep.has_positive IS NULL THEN 1
-                ELSE 0
-            END AS f_ind_enh_{win_label}_immuno_impaired_seroconversion
-        FROM covid_exposed ce
-        LEFT JOIN ever_positive ep ON ep.person_id = ce.person_id
-        LEFT JOIN ever_negative_after_exposure ena ON ena.person_id = ce.person_id
-    )
-
-    SELECT * FROM agg
-    """
-
-    print(f"  [{win_label}] Extracting impaired seroconversion...")
-    result_df = run_query(cur, sql)
-    result_df.columns = [c.lower() for c in result_df.columns]
-
-    # Ensure all cohort patients are present with default 0
-    pids = cohort_df[["person_id"]].drop_duplicates().copy()
-    pids["person_id"] = pids["person_id"].astype("int64")
-
-    if not result_df.empty:
-        result_df["person_id"] = result_df["person_id"].astype("int64")
-        result = pids.merge(result_df, on="person_id", how="left")
-    else:
-        result = pids.copy()
-
-    col_name = f"f_ind_enh_{win_label}_immuno_impaired_seroconversion"
-    if col_name not in result.columns:
-        result[col_name] = 0
-    result[col_name] = result[col_name].fillna(0).astype("int8")
-
-    print(f"  [{win_label}] Impaired seroconversion: {result[col_name].sum():,} cases")
-    return result[["person_id", col_name]]
 
 
 # =============================================================================
@@ -1204,10 +1165,10 @@ def build_composite_features(
             pids = pids.merge(tmp[["person_id", col]], on="person_id", how="left")
             pids[col] = pids[col].fillna(0).astype("int8")
 
-            # Continuous: max severity ratio (peak / normal_high) across troponin & BNP
+            # Continuous: larger of the troponin peak ratio and NT-proBNP peak / 125
             severity_parts = []
             if trop_peak in tmp.columns:
-                severity_parts.append(tmp[trop_peak] / 0.04)  # troponin normal_high
+                severity_parts.append(tmp[trop_peak])  # already a ratio to the assay's upper limit
             if bnp_peak in tmp.columns:
                 severity_parts.append(tmp[bnp_peak] / 125.0)  # nt_probnp normal_high
             if severity_parts:
@@ -1247,6 +1208,23 @@ def build_composite_features(
     return pids
 
 
+# Procedure names of the gastrointestinal composites.  "Endoscopy" alone also matches nasal,
+# joint and intracranial endoscopy and vessel harvest, and most upper endoscopies are named
+# "Esophagogastroduodenoscopy" without the word endoscopy.
+GI_ENDOSCOPY_PATTERNS = (
+    "%ENDOSCOP%", "%COLONOSCOP%", "%SIGMOIDOSCOP%", "%GASTRODUODENOSCOP%", "%ESOPHAGOSCOP%",
+    "%GASTROSCOP%", "%ENTEROSCOP%", "%ILEOSCOP%",
+)
+NOT_GI_ENDOSCOPY_PATTERNS = (
+    "%NASAL%", "%NEUROENDOSCOP%", "%HARVEST%", "%WRIST%", "%BRONCHOSCOP%", "%LARYNGOSCOP%", "%CATARACT%",
+    "%URETHRA%", "%OOPHORECTOMY%", "%WITHOUT IMAGING OR ENDOSCOPIC GUIDANCE%", "%REFERRAL%",
+)
+GI_BIOPSY_SITE_PATTERNS = (
+    "%ESOPHAG%", "%GASTR%", "%STOMACH%", "%DUODEN%", "%INTESTIN%", "%ENTEROSCOP%", "%COLON%",
+    "%SIGMOID%", "%RECTAL%", "%RECTUM%",
+)
+
+
 def _extract_gi_persistence(cur, cohort_df: pd.DataFrame, start_days: int = 30, end_days: int = 180) -> pd.DataFrame:
     """
     Extract GI-persistence cluster features within a specified window.
@@ -1265,36 +1243,43 @@ def _extract_gi_persistence(cur, cohort_df: pd.DataFrame, start_days: int = 30, 
 
     prepare_temp_cohort(cur, wdf)
 
-    # GI symptoms via condition_occurrence with ancestor concepts
+    # GI symptoms via condition_occurrence with ancestor concepts. Dysmenorrhea (194696) lies below abdominal pain,
+    # hematemesis (26727) below vomiting. "Nausea and vomiting" lies below both nausea and vomiting, not above them.
+    hierarchy = condition_ancestor(cur)
+    not_gi = f"SELECT descendant_concept_id FROM {hierarchy} x WHERE ancestor_concept_id IN (194696, 26727)"
     sql = f"""
     SELECT
         c.person_id,
-        MAX(CASE WHEN ca.ancestor_concept_id IN (196523, 4091513, 196152)    THEN 1 ELSE 0 END) AS f_comp_gi_chronic_diarrhea,
-        MAX(CASE WHEN ca.ancestor_concept_id IN (200219, 4103703)             THEN 1 ELSE 0 END) AS f_comp_gi_abdominal_pain,
-        MAX(CASE WHEN ca.ancestor_concept_id IN (27674, 4101344)              THEN 1 ELSE 0 END) AS f_comp_gi_nausea_vomiting
+        MAX(CASE WHEN ca.ancestor_concept_id = 196523 THEN 1 ELSE 0 END) AS f_comp_gi_chronic_diarrhea,
+        MAX(CASE WHEN ca.ancestor_concept_id = 200219
+                  AND co.condition_concept_id NOT IN ({not_gi}) THEN 1 ELSE 0 END) AS f_comp_gi_abdominal_pain,
+        MAX(CASE WHEN ca.ancestor_concept_id IN (31967, 441408)
+                  AND co.condition_concept_id NOT IN ({not_gi}) THEN 1 ELSE 0 END) AS f_comp_gi_nausea_vomiting
     FROM #cohort_temp c
     LEFT JOIN {CDM}.condition_occurrence co
       ON co.person_id = c.person_id
      AND co.condition_start_date BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-    LEFT JOIN {CDM}.concept_ancestor ca
+    LEFT JOIN {hierarchy} ca
       ON ca.descendant_concept_id = co.condition_concept_id
-     AND ca.ancestor_concept_id IN (196523, 4091513, 196152, 200219, 4103703, 27674, 4101344)
+     AND ca.ancestor_concept_id IN (196523, 200219, 31967, 441408)  -- diarrhea, abdominal pain, nausea, vomiting
     GROUP BY c.person_id
     """
     gi_symptoms = run_query(cur, sql)
     gi_symptoms.columns = [c.lower() for c in gi_symptoms.columns]
 
     # GI procedures (endoscopy, colonoscopy, biopsy)
+    def name_like(patterns):
+        # COALESCE: NOT (NULL LIKE ...) would be NULL for procedures without a concept
+        return "(" + " OR ".join(f"COALESCE(UPPER(cn.concept_name), '') LIKE '{p}'" for p in patterns) + ")"
+
     sql2 = f"""
     SELECT
         c.person_id,
-        MAX(CASE WHEN UPPER(cn.concept_name) LIKE '%ENDOSCOP%'
-                   OR UPPER(cn.concept_name) LIKE '%COLONOSCOP%'
-                   OR UPPER(cn.concept_name) LIKE '%SIGMOIDOSCOP%' THEN 1 ELSE 0 END) AS f_comp_gi_endoscopy,
-        MAX(CASE WHEN UPPER(cn.concept_name) LIKE '%BIOPSY%GI%'
-                   OR UPPER(cn.concept_name) LIKE '%BIOPSY%INTESTIN%'
-                   OR UPPER(cn.concept_name) LIKE '%BIOPSY%COLON%'
-                   OR UPPER(cn.concept_name) LIKE '%BIOPSY%GASTRIC%' THEN 1 ELSE 0 END) AS f_comp_gi_biopsy
+        MAX(CASE WHEN {name_like(GI_ENDOSCOPY_PATTERNS)}
+                  AND NOT {name_like(NOT_GI_ENDOSCOPY_PATTERNS)} THEN 1 ELSE 0 END) AS f_comp_gi_endoscopy,
+        MAX(CASE WHEN UPPER(cn.concept_name) LIKE '%BIOPS%'
+                  AND {name_like(GI_BIOPSY_SITE_PATTERNS)}
+                  AND NOT {name_like(NOT_GI_ENDOSCOPY_PATTERNS)} THEN 1 ELSE 0 END) AS f_comp_gi_biopsy
     FROM #cohort_temp c
     LEFT JOIN {CDM}.procedure_occurrence po
       ON po.person_id = c.person_id
@@ -1367,8 +1352,9 @@ _TD_CRP_ESR_ELEVATED = (
     "esr_abnormal_any",
 )
 
+# Symptom proxy: belongs to the symptom_proxies family, not to a mechanism set
 _TD_POST_ACUTE_RESPIRATORY = (
-    "enh_viral_resp_dx_any",
+    "sym_resp_dx_any",
 )
 
 # Restored (2026-07-17): coag_activation_any / coag_ddimer_elev_proxy were removed
@@ -1386,7 +1372,6 @@ _TD_EMERGING_DYSAUTONOMIA = (
 _TD_LATE_AUTOIMMUNE = (
     "enh_immuno_ana_ordered",
     "enh_immuno_antiphospholipid_ordered",
-    "enh_immuno_rheumatology_visit",
     "enh_immuno_new_rheum_dx",
 )
 
@@ -1413,7 +1398,8 @@ _TD_DEFINITIONS: Dict[str, Tuple[str, ...]] = {
     "f_comp_td_unresolved_thrombosis":    _TD_UNRESOLVED_THROMBOSIS,
 }
 
-# Multi-system score: which mechanism families to check
+# Multi-system score: which mechanism families to check (symptom proxies, f_ind_sym_*,
+# match none of these)
 _TD_MULTISYSTEM_GROUPS: Dict[str, Tuple[str, ...]] = {
     "viral":  ("viral_", "enh_viral_"),
     "immuno": ("immuno_", "enh_immuno_"),
@@ -1426,6 +1412,7 @@ def build_temporal_divergence_composites(
     cohort_df: pd.DataFrame,
     post_acute_days: int = 30,
     max_window_end_day: Optional[int] = None,
+    min_window_start_day: int = 0,
 ) -> pd.DataFrame:
     """Build temporal-divergence composite features from multi-window binaries.
 
@@ -1442,6 +1429,8 @@ def build_temporal_divergence_composites(
     from drawing on windows that overlap the PASC label window (day ≥60).
     For a w0-21 experiment, no windows qualify → td_* all = 0.
     For a w0-60 experiment with max_window_end_day=60, only w30_60 qualifies.
+    *min_window_start_day* is the start of the model's own window: sub-windows that
+    start earlier are excluded, so a w60-90 model does not see days 30-60.
 
     Parameters
     ----------
@@ -1453,6 +1442,8 @@ def build_temporal_divergence_composites(
     max_window_end_day : int or None
         If given, only include windows whose end day <= this value.
         Prevents temporal leakage into the PASC label window.
+    min_window_start_day : int, default 0
+        Only include windows whose start day >= this value.
 
     Returns
     -------
@@ -1472,7 +1463,7 @@ def build_temporal_divergence_composites(
             end_d = int(parts[1])
         except (ValueError, IndexError):
             continue
-        if start_d < post_acute_days:
+        if start_d < max(post_acute_days, min_window_start_day):
             continue
         if max_window_end_day is not None and end_d > max_window_end_day:
             continue
@@ -1587,96 +1578,32 @@ def build_temporal_divergence_composites(
 class EnhViralIndicator(Enum):
     """Enhanced viral persistence / reactivation indicators."""
 
-    # REMOVED 2026-05-13 (v3): this indicator was a renamed duplicate of
-    # ViralIndicator.ANY_POS_SARS_COV2_TEST (in indicator_definitions.py):
-    # identical concept IDs, identical value_concept_ids, identical
-    # MEAS_ANY_RECORDED kind. The "late" naming was aspirational -- no
-    # temporal lateness was enforced at the spec level. Empirically at
-    # w0_21: prevalence 47.5%, correlation with PASC -0.058 (slight
-    # negative). The feature was behaving as a cohort-modality /
-    # ascertainment-completeness indicator rather than a viral persistence
-    # indicator. Removed to clean up the SHAP interpretation of the viral
-    # mechanism arm. The literature-faithful viral persistence indicators
-    # live in ViralIndicator.PERSISTENT_POS_SARS_COV2_{STRICT,14D,ANY}.
-    #
-    # LATE_POS_SARS_COV2 = IndicatorSpec(
-    #     label="Any positive SARS-CoV-2 test in window (for late-window use)",
-    #     kind=IndicatorKind.MEAS_ANY_RECORDED,
-    #     table="CDMPHI.measurement",
-    #     concepts_any_of=(
-    #         ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS,
-    #                     direct_ids=(706169, 586526, 706170, 706163, 723476)),
-    #     ),
-    #     value_concept_ids=tuple(COVID_PCR_POSITIVE_VALUES),
-    # )
-
-    # EBV: separate ordered vs positive, PCR vs serology
-    EBV_PCR_ANY = IndicatorSpec(
-        label="EBV PCR test (any result/value recorded)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES,
-                        loinc_codes=("32585-2",)),
-        ),
-        require_any_value=True,
-    )
-
     EBV_EARLY_ANTIGEN = IndicatorSpec(
-        label="EBV early antigen (EA) IgG — reactivation marker",
+        label="EBV early antigen antibody (reactivation marker)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES,
-                        loinc_codes=("24007-2", "30339-6")),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                3029892,   # EBV early diffuse IgG [Units/volume] in Serum
+                3006627,   # EBV early IgG [Units/volume] in Serum
+                3011390,   # EBV early diffuse antibody [Presence] in Serum
+            )),
         ),
-        source_value_patterns=("%ebv%early antigen%", "%ebv%ea%igg%", "%ebv%ea-d%"),
+        source_value_patterns=("%ebv%early antigen%", "%ebv%ea-d%"),
         require_any_value=True,
     )
 
     EBV_VCA_IGM = IndicatorSpec(
-        label="EBV VCA IgM — acute/reactivation marker",
+        label="EBV capsid IgM (acute infection or reactivation marker)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES,
-                        loinc_codes=("7885-7",)),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                3007844,   # EBV capsid IgM [Units/volume] in Serum
+            )),
         ),
         source_value_patterns=("%ebv%vca%igm%", "%ebv%capsid%igm%"),
         require_any_value=True,
-    )
-
-    # CMV: any PCR row with a result value (upgraded from ordering-only)
-    CMV_PCR_ANY = IndicatorSpec(
-        label="CMV PCR test (any result/value recorded)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(37172169,)),
-        ),
-        require_any_value=True,
-    )
-
-    # GI symptoms (condition-based, any occurrence in window)
-    GI_DX_ANY = IndicatorSpec(
-        label="GI diagnosis (diarrhea, abdominal pain, nausea) in window",
-        kind=IndicatorKind.COND_ANY_RECORDED,
-        table="CDMPHI.condition_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(196523, 200219, 27674)),
-        ),
-    )
-
-    # Respiratory symptoms (condition-based, any occurrence in window)
-    RESP_DX_ANY = IndicatorSpec(
-        label="Respiratory symptoms (cough, dyspnea) in window",
-        kind=IndicatorKind.COND_ANY_RECORDED,
-        table="CDMPHI.condition_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(254761, 312437)),
-        ),
     )
 
     # --- SARS-CoV-2 antibody subtypes (decomposition of aggregate) ---
@@ -1688,28 +1615,25 @@ class EnhViralIndicator(Enum):
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
                 1988397,  # SARS-CoV-2 nucleocapsid IgG Ab (audit-validated)
             )),
-            # was: (723478, 40771922)
-            #   723478 = ORF1ab NAA (NOT nucleocapsid; PCR target gene)
-            #   40771922 = eGFR (kidney function lab) — fired on 33,396 patients
         ),
         source_value_patterns=("%nucleocapsid%igg%", "%sars%cov%nucleocapsid%", "%covid%nucleocapsid%"),
         require_any_value=True,
     )
 
-    SARS_COV2_SPIKE_IGG = IndicatorSpec(
-        label="SARS-CoV-2 spike IgG (vaccination or infection response)",
+    # The database does not name the target of most SARS-CoV-2 IgG tests, so spike IgG cannot be separated.
+    # No pattern on "spike": it also finds the M-spike of myeloma tests.
+    SARS_COV2_IGG_MEASURED = IndicatorSpec(
+        label="SARS-CoV-2 IgG measured (any target)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
-                1988202,  # SARS-CoV-2 spike IgG (audit-validated)
-                4132298,  # SARS-CoV-2 IgG
-                4196936,  # SARS-CoV-2 IgG Ab [quantitative]
-                4211116,  # SARS-CoV-2 IgG Ab [qualitative]
+                706177,    # SARS-CoV-2 IgG [Units/volume] in Serum or Plasma
+                723474,    # SARS-CoV-2 IgG [Presence] in Serum or Plasma
+                1988202,   # SARS-CoV-2 S protein IgG [Presence] in Serum or Plasma
             )),
-            # was: 40763481 included — maps to original-SARS IgG Ab, not CoV-2
         ),
-        source_value_patterns=("%spike%igg%", "%sars%cov%igg%", "%covid%igg%", "%sars%igg%"),
+        source_value_patterns=("%sars%igg%", "%covid%igg%"),
         require_any_value=True,
     )
 
@@ -1726,22 +1650,38 @@ class EnhViralIndicator(Enum):
         require_any_value=True,
     )
 
-    # REMOVED: 0% prevalence in Mount Sinai OMOP — no data captured
-    # SARS_COV2_NEUTRALIZING = IndicatorSpec(
-    #     label="SARS-CoV-2 neutralizing antibody",
-    #     kind=IndicatorKind.MEAS_ANY_RECORDED,
-    #     table="CDMPHI.measurement",
-    #     concepts_any_of=(
-    #         ConceptSpec(kind=ConceptSourceKind.NAME_PATTERN,
-    #                     name_patterns=("%SARS%COV%2%NEUTRALI%",),
-    #                     domain_id="Measurement"),
-    #     ),
-    #     source_value_patterns=("%sars%neutraliz%", "%covid%neutraliz%"),
-    #     require_any_value=True,
-    # )
-
 
 ENH_VIRAL_INDICATOR_LIST = list(EnhViralIndicator)
+
+
+class SymptomProxyIndicator(Enum):
+    """Symptoms, not mechanisms: family symptom_proxies (f_ind_sym_*), only in the configuration mechsig_all_sym."""
+
+    # GI symptoms (condition-based, any occurrence in window)
+    GI_DX_ANY = IndicatorSpec(
+        label="GI diagnosis (diarrhea, abdominal pain, nausea or vomiting) in window",
+        kind=IndicatorKind.COND_ANY_RECORDED,
+        table="CDMPHI.condition_occurrence",
+        concepts_any_of=(
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
+                        ancestor_ids=(196523, 200219, 31967, 441408)),   # diarrhea, abdominal pain, nausea, vomiting
+        ),
+        exclude_ancestor_ids=(194696, 26727),   # Dysmenorrhea, below abdominal pain; hematemesis, below vomiting
+    )
+
+    # Respiratory symptoms (condition-based, any occurrence in window)
+    RESP_DX_ANY = IndicatorSpec(
+        label="Respiratory symptoms (cough, dyspnea) in window",
+        kind=IndicatorKind.COND_ANY_RECORDED,
+        table="CDMPHI.condition_occurrence",
+        concepts_any_of=(
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
+                        ancestor_ids=(254761, 312437)),
+        ),
+    )
+
+
+SYMPTOM_PROXY_INDICATOR_LIST = list(SymptomProxyIndicator)
 
 
 class EnhImmunoIndicator(Enum):
@@ -1767,6 +1707,7 @@ class EnhImmunoIndicator(Enum):
             ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("4498-2",)),
         ),
         source_value_patterns=("%complement c4%", "%complement 4%"),
+        exclude_concept_ids=(3022420,),   # Complement C4a, a split product
         require_any_value=True,
     )
 
@@ -1788,7 +1729,7 @@ class EnhImmunoIndicator(Enum):
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("8061-4",)),
+            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("8061-4", "42254-3", "5048-4")),
         ),
         source_value_patterns=("%antinuclear%antibod%", "%ana %screen%", "%ana %titer%"),
         require_any_value=True,
@@ -1829,45 +1770,26 @@ class EnhImmunoIndicator(Enum):
                 "%B2 GLYCOPROTEIN%",
                 "%LUPUS ANTICOAGULANT%",
             ), domain_id="Measurement"),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                3019174,   # dRVVT (LA screen)
+                3032493,   # dRVVT screen to confirm ratio
+                40759273,  # Beta 2 glycoprotein 1 antibody IgA, IgG and IgM panel
+                3034807,   # Phospholipid IgM antibody
+                3010297,   # aPTT with excess hexagonal phase phospholipid
+            )),
         ),
         source_value_patterns=("%antiphospholipid%", "%anticardiolipin%", "%lupus anticoag%", "%beta-2 glycoprotein%"),
         require_any_value=True,
     )
 
-    # Post-COVID rheumatologic diagnosis
-    # Concept audit (2026-05-01): expanded value-set after audit found prior tuple
-    # captured only ~30% of true rheumatic patients in cohort. Vasculitis
-    # ancestor 81893 was too broad (449 descendants dominated by phlebitis/
-    # varicose); replaced with curated 8-id vasculitis subset.
     NEW_RHEUM_DX = IndicatorSpec(
-        label="New autoimmune/rheumatologic diagnosis in window",
+        label="New rheumatologic diagnosis (none before the index date)",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(
-                            # Core rheumatology
-                            80809,    # RA
-                            257628,   # Rheumatic disease (broad)
-                            134442,   # Dermatomyositis
-                            80182,    # SLE
-                            80800,    # Systemic sclerosis / scleroderma
-                            254443,   # Sjogren syndrome
-                            255348,   # Polymyositis
-                            # Vasculitis (curated, was: 81893 — too broad)
-                            313219,   # GPA (Wegener)
-                            4101602,  # IgA vasculitis (HSP)
-                            436642,   # Behcet disease
-                            314963,   # Giant cell arteritis
-                            4290976,  # Temporal arteritis
-                            314381,   # Kawasaki disease
-                            42535714, # ANCA-positive vasculitis
-                            196431,   # Hypersensitivity vasculitis
-                        )),
-            # was: (257628, 80809, 134442, 4058824, 81893)
-            #   4058824 — not Sjogren (correct = 254443)
-            #   81893 — vasculitis ancestor too broad (449 descendants)
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=RHEUMATIC_ANCESTOR_IDS),
         ),
+        none_before_index=True,
     )
 
     # JAK inhibitor / DMARD initiation post-acute
@@ -1879,40 +1801,32 @@ class EnhImmunoIndicator(Enum):
             "tofacitinib", "baricitinib", "ruxolitinib", "upadacitinib",
         ),
         source_value_patterns=("%tofacitinib%", "%xeljanz%", "%baricitinib%", "%olumiant%", "%ruxolitinib%"),
+        exclude_source_patterns=LOCAL_DRUG_FORMS,   # ruxolitinib cream
     )
 
     DMARD_INITIATION = IndicatorSpec(
-        label="DMARD exposure in window",
+        label="DMARD started (none before the index date)",
         kind=IndicatorKind.DRUG_INGREDIENT_DESC,
         table="CDMPHI.drug_exposure",
         rxnorm_ingredient_names=(
             "methotrexate", "hydroxychloroquine", "sulfasalazine",
-            "leflunomide", "azathioprine", "mycophenolate",
+            "leflunomide", "azathioprine",
+            "mycophenolate", "mycophenolate mofetil", "mycophenolic acid",
         ),
         source_value_patterns=("%methotrexate%", "%hydroxychloroquine%", "%plaquenil%", "%sulfasalazine%", "%leflunomide%"),
+        exclude_source_patterns=("%intrathecal%", "%chemo%", "%bicarb%"),   # methotrexate as cancer treatment
+        none_before_index=True,
     )
 
     IVIG_EXPOSURE = IndicatorSpec(
         label="IVIG exposure in window",
         kind=IndicatorKind.DRUG_INGREDIENT_DESC,
         table="CDMPHI.drug_exposure",
-        rxnorm_ingredient_names=("immune globulin",),
-        source_value_patterns=("%ivig%", "%gamunex%", "%gammagard%", "%privigen%", "%octagam%", "%immune globulin%intravenous%"),
-    )
-
-    # Specialty visits
-    RHEUMATOLOGY_VISIT = IndicatorSpec(
-        label="Rheumatology visit in window",
-        kind=IndicatorKind.VISIT_SPECIALTY_NAME,
-        table="CDMPHI.visit_occurrence",
-        specialty_name_patterns=("%rheumatol%",),
-    )
-
-    IMMUNOLOGY_VISIT = IndicatorSpec(
-        label="Immunology / allergy visit in window",
-        kind=IndicatorKind.VISIT_SPECIALTY_NAME,
-        table="CDMPHI.visit_occurrence",
-        specialty_name_patterns=("%immunol%", "%allerg%"),
+        rxnorm_ingredient_names=("immunoglobulin G",),
+        source_value_patterns=("%immune glob%(g%", "%immune glob%g %", "%gamunex%", "%gammagard%", "%privigen%", "%octagam%"),
+        # immunoglobulins against one pathogen or antigen, and trial infusions
+        exclude_source_patterns=("%hyperimmune%", "%placebo%", "%rho(d)%", "%rhogam%", "%hepatitis%", "%tetanus%", "%rabies%",
+                                 "%botul%", "%cytomeg%", "%varicella%", "%thymocyte%"),
     )
 
     # --- Literature-driven: cytokines ---
@@ -1921,7 +1835,6 @@ class EnhImmunoIndicator(Enum):
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("47032-8",)),
             ConceptSpec(kind=ConceptSourceKind.NAME_PATTERN,
                         name_patterns=("%INTERLEUKIN%1%BETA%",),
                         domain_id="Measurement"),
@@ -1930,21 +1843,6 @@ class EnhImmunoIndicator(Enum):
         require_any_value=True,
     )
 
-    # REMOVED: 0.02% prevalence — too sparse for modeling
-    # ANY_IFNG = IndicatorSpec(
-    #     label="IFN-γ measured (any result recorded)",
-    #     kind=IndicatorKind.MEAS_ANY_RECORDED,
-    #     table="CDMPHI.measurement",
-    #     concepts_any_of=(
-    #         ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("33264-3",)),
-    #         ConceptSpec(kind=ConceptSourceKind.NAME_PATTERN,
-    #                     name_patterns=("%INTERFERON%GAMMA%",),
-    #                     domain_id="Measurement"),
-    #     ),
-    #     source_value_patterns=("%ifn%gamma%", "%interferon gamma%"),
-    #     require_any_value=True,
-    # )
-
     # --- Literature-driven: adaptive immune subsets ---
     CD4_COUNT = IndicatorSpec(
         label="CD4+ T-cell count ordered",
@@ -1952,23 +1850,10 @@ class EnhImmunoIndicator(Enum):
         table="CDMPHI.measurement",
         concepts_any_of=(
             ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("24467-3",)),
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(37396514,)),
         ),
         source_value_patterns=("%cd4%count%", "%cd4%abs%", "%t-helper%"),
         require_any_value=True,
     )
-
-    # REMOVED: 0% prevalence — LOINC 8113-2 returns no data in this DB
-    # CD8_COUNT = IndicatorSpec(
-    #     label="CD8+ T-cell count ordered",
-    #     kind=IndicatorKind.MEAS_ANY_RECORDED,
-    #     table="CDMPHI.measurement",
-    #     concepts_any_of=(
-    #         ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("8113-2",)),
-    #     ),
-    #     source_value_patterns=("%cd8%count%", "%cd8%abs%", "%t-cytotoxic%", "%t-suppressor%"),
-    #     require_any_value=True,
-    # )
 
     # --- Literature-driven: autoantibodies — value-gated ---
     DSDNA_ANTIBODY = IndicatorSpec(
@@ -1976,9 +1861,9 @@ class EnhImmunoIndicator(Enum):
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("5130-0",)),
+            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("5130-0", "6457-6", "34187-5")),
         ),
-        source_value_patterns=("%dsdna%", "%double stranded dna%", "%anti-dna%"),
+        source_value_patterns=("%dsdna%", "%double stranded dna%"),
         require_any_value=True,
     )
 
@@ -2010,7 +1895,6 @@ ENH_IMMUNO_INDICATOR_LIST = [
     EnhImmunoIndicator.JAK_INHIBITOR,
     EnhImmunoIndicator.DMARD_INITIATION,
     EnhImmunoIndicator.IVIG_EXPOSURE,
-    # Dropped: RHEUMATOLOGY_VISIT, IMMUNOLOGY_VISIT (utilisation proxies)
     # Cytokines & adaptive immune
     EnhImmunoIndicator.ANY_IL1B,
     EnhImmunoIndicator.CD4_COUNT,
@@ -2047,63 +1931,64 @@ class EnhEndoIndicator(Enum):
         require_any_value=True,
     )
 
-    # REMOVED: 0.02% prevalence — too sparse for modeling
-    # ADAMTS13_ORDERED = IndicatorSpec(
-    #     label="ADAMTS13 activity ordered",
-    #     kind=IndicatorKind.MEAS_ANY_RECORDED,
-    #     table="CDMPHI.measurement",
-    #     concepts_any_of=(
-    #         ConceptSpec(kind=ConceptSourceKind.NAME_PATTERN, name_patterns=("%ADAMTS13%", "%ADAMTS 13%"), domain_id="Measurement"),
-    #     ),
-    #     source_value_patterns=("%adamts%13%", "%adamts13%"),
-    # )
-
-    # Thrombotic sub-types (arterial vs venous)
     DVT_PE = IndicatorSpec(
         label="DVT or PE diagnosis",
-        kind=IndicatorKind.COND_NAME_PATTERN,
-        table="CDMPHI.condition_occurrence",
-        concept_name_patterns=(
-            "%DEEP VEIN THROMBOSIS%",
-            "%PULMONARY EMBOLISM%",
-            "%PULMONARY THROMBOEMBOLISM%",
-        ),
-    )
-
-    ARTERIAL_THROMBOSIS = IndicatorSpec(
-        label="Arterial thrombotic event (MI, stroke)",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(
-                            312327,   # MI
-                            4310996,  # Cerebral infarction / ischemic stroke
-                        )),
-            # 373503 TIA removed: transient ischemia (no infarction), never in
-            # the original THROMBOTIC_EVENTS; keeps this a completed-event flag.
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                4133004,   # Deep venous thrombosis
+                440417,    # Pulmonary embolism
+            )),
         ),
+        exclude_ancestor_ids=(40479606,),   # Septic pulmonary embolism
     )
 
-    # Myocarditis / pericarditis
+    ARTERIAL_THROMBOSIS = IndicatorSpec(
+        label="Arterial thrombotic event (MI, stroke), without TIA",
+        kind=IndicatorKind.COND_ANY_RECORDED,
+        table="CDMPHI.condition_occurrence",
+        concepts_any_of=(
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                312327,    # Acute myocardial infarction
+                443454,    # Cerebral infarction
+                4310996,   # Ischemic stroke
+            )),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                4329847,   # Myocardial infarction, unspecified: the concept only, its descendants include old infarctions
+            )),
+        ),
+        exclude_concept_ids=(37309626,),   # Myocardial infarction due to demand ischemia (type 2)
+        # the same diagnosis recorded under the unspecified concept
+        exclude_source_patterns=("%myocardial infarction type 2%", "%myocardial infarction, type 2%",
+                                 "%type 2 myocardial infarction%", "%type 2 mi (%"),
+    )
+
     MYOCARDITIS_PERICARDITIS = IndicatorSpec(
         label="Myocarditis or pericarditis diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(314383, 320116)),  # Myocarditis, Pericarditis
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                314383,    # Myocarditis
+                4138837,   # Pericarditis
+            )),
         ),
-        source_value_patterns=("%myocardit%", "%pericardit%"),
     )
 
-    # AKI / proteinuria as microvascular injury
     AKI_DIAGNOSIS = IndicatorSpec(
         label="Acute kidney injury diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(197320,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                197320,    # Acute kidney injury
+                444044,    # Acute tubular necrosis
+                40481064,  # Acute renal cortical necrosis
+            )),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                761083,    # Acute injury of kidney (no longer standard, still used in the records)
+            )),
         ),
     )
 
@@ -2115,6 +2000,7 @@ class EnhEndoIndicator(Enum):
             "%PROTEINURIA%",
             "%ALBUMINURIA%",
         ),
+        exclude_name_patterns=("%ANEMIA%",),   # vitamin B12 deficiency anemia with proteinuria
     )
 
     # POTS / orthostatic intolerance (exploratory)
@@ -2127,7 +2013,6 @@ class EnhEndoIndicator(Enum):
             "%ORTHOSTATIC HYPOTENSION%",
             "%ORTHOSTATIC INTOLERANCE%",
         ),
-        source_value_patterns=("%pots%", "%orthostatic%", "%dysautonomia%", "%postural tachycardia%"),
     )
 
     # Antiplatelet (separate from anticoagulant)
@@ -2137,88 +2022,25 @@ class EnhEndoIndicator(Enum):
         table="CDMPHI.drug_exposure",
         rxnorm_ingredient_names=(
             "clopidogrel", "prasugrel", "ticagrelor", "dipyridamole",
+            "aspirin", "cangrelor", "cilostazol",
         ),
         source_value_patterns=("%clopidogrel%", "%plavix%", "%ticagrelor%", "%brilinta%"),
     )
 
-    # Vascular imaging
-    VASCULAR_IMAGING = IndicatorSpec(
-        label="Vascular imaging (echo, vascular US, CTPA)",
-        kind=IndicatorKind.PROC_NAME_PATTERN,
-        table="CDMPHI.procedure_occurrence",
-        concept_name_patterns=(
-            "%ECHOCARDIOGRA%",
-            "%CT PULMONARY ANGIO%",
-            "%VASCULAR ULTRASOUND%",
-            "%DOPPLER%VENOUS%",
-        ),
-    )
-
-    # --- Literature-driven: coagulation labs ---
-    PT_INR_ORDERED = IndicatorSpec(
-        label="PT/INR test ordered",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES,
-                        loinc_codes=("34714-6", "5902-2", "6301-6")),  # INR, PT
-        ),
-        source_value_patterns=("%inr%", "%prothrombin time%"),
-    )
-
-    APTT_ORDERED = IndicatorSpec(
-        label="aPTT test ordered",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("3173-2",)),
-        ),
-        source_value_patterns=("%aptt%", "%activated partial thromboplastin%"),
-    )
-
-    # --- Literature-driven: cardiac ---
     ARRHYTHMIA_DX = IndicatorSpec(
         label="Arrhythmia diagnosis (any type)",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS,
-                        ancestor_ids=(
-                            313217,   # Atrial fibrillation
-                            314665,   # Atrial flutter
-                            316999,   # Heart disease — cardiac arrhythmia
-                            4068155,  # Tachycardia (supraventricular)
-                            4103295,  # Ventricular tachycardia
-                        )),
-        ),
-        source_value_patterns=("%arrhythm%", "%atrial fib%", "%atrial flutter%"),
-    )
-
-    CARDIAC_IMAGING_ORDERED = IndicatorSpec(
-        label="Cardiac imaging ordered (echo, cardiac MRI, CT coronary)",
-        kind=IndicatorKind.PROC_NAME_PATTERN,
-        table="CDMPHI.procedure_occurrence",
-        concept_name_patterns=(
-            "%ECHOCARDIOGRA%",
-            "%CARDIAC MRI%",
-            "%CARDIAC MAGNETIC%",
-            "%CT CORONARY%",
-            "%MYOCARDIAL PERFUSION%",
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                44784217,  # Cardiac arrhythmia
+                4103295,   # Ventricular tachycardia
+            )),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                45877319,  # Cardiac arrhythmia (LOINC answer, recorded as a diagnosis)
+            )),
         ),
     )
-
-    # REMOVED: 0% prevalence — concept name patterns match nothing
-    # EXERCISE_INTOLERANCE_DX = IndicatorSpec(
-    #     label="Exercise intolerance / deconditioning diagnosis",
-    #     kind=IndicatorKind.COND_NAME_PATTERN,
-    #     table="CDMPHI.condition_occurrence",
-    #     concept_name_patterns=(
-    #         "%EXERCISE INTOLERANCE%",
-    #         "%DECONDITIONING%",
-    #         "%REDUCED EXERCISE TOLERANCE%",
-    #     ),
-    #     source_value_patterns=("%exercise intolerance%", "%deconditioning%"),
-    # )
 
 
 ENH_ENDO_INDICATOR_LIST = [
@@ -2235,8 +2057,6 @@ ENH_ENDO_INDICATOR_LIST = [
     EnhEndoIndicator.POTS_ORTHOSTATIC,
     # Treatment exposure (kept — not workup)
     EnhEndoIndicator.ANTIPLATELET_THERAPY,
-    # Dropped: PT_INR_ORDERED, APTT_ORDERED (numeric quant stream covers these)
-    # Dropped: VASCULAR_IMAGING, CARDIAC_IMAGING_ORDERED (workup proxies)
     # Cardiac diagnosis (kept — directional)
     EnhEndoIndicator.ARRHYTHMIA_DX,
 ]
@@ -2262,12 +2082,14 @@ class EnhExploratoryIndicator(Enum):
         rxnorm_ingredient_names=(
             "cetirizine", "loratadine", "fexofenadine", "diphenhydramine",
             "hydroxyzine", "famotidine", "ranitidine",
+            "levocetirizine", "desloratadine", "cimetidine", "nizatidine",
         ),
         source_value_patterns=(
             "%cetirizine%", "%zyrtec%", "%loratadine%", "%claritin%",
             "%fexofenadine%", "%allegra%", "%diphenhydramine%", "%benadryl%",
             "%famotidine%", "%pepcid%",
         ),
+        exclude_source_patterns=("%mouthwash%", "%lidocaine%", "%topical%", "%cream%"),
     )
 
     LEUKOTRIENE_ANTAGONIST = IndicatorSpec(
@@ -2287,6 +2109,7 @@ class EnhExploratoryIndicator(Enum):
             "%FLUSHING%",
             "%ANGIOEDEMA%",
         ),
+        exclude_name_patterns=("%MENOPAUS%", "%CLIMACTERIC%"),
     )
 
 
@@ -2316,6 +2139,7 @@ def audit_concept_availability(
             "enh_immuno": ENH_IMMUNO_INDICATOR_LIST,
             "enh_endo": ENH_ENDO_INDICATOR_LIST,
             "enh_exploratory": ENH_EXPLORATORY_INDICATOR_LIST,
+            "symptom_proxies": SYMPTOM_PROXY_INDICATOR_LIST,
         }
 
     n_total = cohort_df["person_id"].nunique()
@@ -2334,12 +2158,9 @@ def audit_concept_availability(
           AND m.value_as_number IS NOT NULL
           AND m.person_id IN (SELECT person_id FROM #cohort_temp)
         """
-        # Need cohort temp table
-        try:
-            df = run_query(cur, sql)
-            cnt = int(df.iloc[0, 0]) if not df.empty else 0
-        except Exception:
-            cnt = 0
+        # Needs the #cohort_temp table
+        df = run_query(cur, sql)
+        cnt = int(df.iloc[0, 0]) if not df.empty else 0
         rows.append({
             "family": "numeric_lab",
             "name": lab_name,
@@ -2425,29 +2246,36 @@ def _route_cbc_to_mechanism(cols: List[str]) -> Dict[str, List[str]]:
     return {"immuno": immuno, "endo": endo}
 
 
+def is_symptom_proxy(col: str) -> bool:
+    """True for columns that record symptoms or their work-up rather than a mechanism."""
+    return col.startswith(("f_ind_sym_", "f_comp_gi_", "f_comp_td_post_acute_respiratory"))
+
+
 def _route_composites_to_mechanism(cols: List[str]) -> Dict[str, List[str]]:
     """Route composite columns into mechanistic groups (exclusive).
 
     Mapping rationale:
-      Viral composites – GI-persistence cluster (viral persistence → gut):
-        f_comp_gi_*
       Immuno composites – complement + inflammation clusters:
         f_comp_*_complement_*, f_comp_*_complement_crp_ddimer
       Endo composites – organ-injury composites:
         f_comp_*_cardiac_injury, f_comp_*_renal_injury
 
     Temporal-divergence composites (f_comp_td_*):
-      Viral:  td_post_acute_respiratory
       Immuno: td_crp_esr_elevated, td_late_autoimmune, td_persistent_cytokine
       Endo:   td_sustained_coag, td_emerging_dysautonomia, td_unresolved_thrombosis
       All-only: td_multisystem_late (not routed to a single mechanism)
+
+    The symptom proxies (f_comp_gi_*, f_comp_td_post_acute_respiratory*) are not
+    composites of a mechanism; they are in the symptom_proxies family and must not
+    reach this function.
     """
+    symptom = [c for c in cols if is_symptom_proxy(c)]
+    if symptom:
+        raise ValueError(f"symptom proxies passed as mechanism composites: {symptom[:5]}")
     viral, immuno, endo = [], [], []
     for c in cols:
         # --- Temporal-divergence composites ---
-        if "_td_post_acute_respiratory" in c:
-            viral.append(c)
-        elif "_td_crp_esr_elevated" in c or "_td_late_autoimmune" in c or "_td_persistent_cytokine" in c:
+        if "_td_crp_esr_elevated" in c or "_td_late_autoimmune" in c or "_td_persistent_cytokine" in c:
             immuno.append(c)
         elif "_td_sustained_coag" in c or "_td_emerging_dysautonomia" in c or "_td_unresolved_thrombosis" in c:
             endo.append(c)
@@ -2457,8 +2285,6 @@ def _route_composites_to_mechanism(cols: List[str]) -> Dict[str, List[str]]:
             # mechsig_all / mechsig_full via the "all" bucket.
             pass
         # --- Original composites ---
-        elif "_gi_" in c:
-            viral.append(c)
         elif "complement" in c:
             immuno.append(c)
         elif "cardiac" in c or "renal" in c:
@@ -2481,7 +2307,8 @@ def build_enhanced_model_configs(feature_families: Dict[str, List[str]]) -> Dict
         antony_comorbidities, antony_symptoms, antony_drugs,
         antony_demographics, antony_treatment, ext_features,
         mechsig_viral, mechsig_immuno, mechsig_endo, mechsig_exploratory,
-        numeric_labs, cbc_indices, lab_trajectories, composites, temporal_trends
+        symptom_proxies, numeric_labs, cbc_indices, lab_trajectories, composites,
+        temporal_trends
 
     Note: legacy `mechsig_*_orig` / `mechsig_*_enh` family keys are still
     accepted (merged into the corresponding plain `mechsig_<m>` family) for
@@ -2500,9 +2327,9 @@ def build_enhanced_model_configs(feature_families: Dict[str, List[str]]) -> Dict
 
     ext_cols = feature_families.get("ext_features", [])
 
-    # Step 5: engagement controls are forced into ALL configs (never Boruta-droppable).
-    # These soak up the ascertainment pathway so that mechanism features are not
-    # rewarded for encoding "patient had MSHS contact".
+    # The engagement control is forced into every config from baseline_ext on (never
+    # dropped by Boruta), so that mechanism features are not rewarded for encoding
+    # contact with the health system.
     eng_cols = feature_families.get("engagement_controls", [])
 
     baseline_ext = antony_cols + ext_cols + eng_cols
@@ -2547,6 +2374,9 @@ def build_enhanced_model_configs(feature_families: Dict[str, List[str]]) -> Dict
     # Cross-mechanism composites (not in any single-mechanism config)
     cross_mech = [c for c in composites if "_td_multisystem_late" in c]
 
+    # Symptoms and their work-up: in no mechanism set, only in mechsig_all_sym
+    symptom_proxies = feature_families.get("symptom_proxies", [])
+
     # Cross-window summaries
     xw_summaries = feature_families.get("cross_window_summaries", [])
 
@@ -2563,6 +2393,9 @@ def build_enhanced_model_configs(feature_families: Dict[str, List[str]]) -> Dict
         "mechsig_immuno": baseline_ext + immuno + quant_immuno,
         "mechsig_endo": baseline_ext + endo + quant_endo,
         "mechsig_all": baseline_ext + all_mech + all_quant + cross_mech,
+
+        # Sensitivity: the combined set plus the symptom proxies
+        "mechsig_all_sym": baseline_ext + all_mech + all_quant + cross_mech + symptom_proxies,
 
         # Temporal-trend additions derived from sequential windows.
         "mechsig_temporal": baseline_ext + temporal_trends,
@@ -2588,10 +2421,8 @@ def build_enhanced_model_configs(feature_families: Dict[str, List[str]]) -> Dict
     # between (a) healthcare-engagement controls, (b) extended demographics /
     # severity / serology, and (c) mechanistic features.
     #
-    #   f_eng_* columns (6): n_encounters_pre_index_1y, has_pcp_pre_index,
-    #       insurance_{commercial, medicaid, medicare, self_pay}
-    #   See combined_features.py::extract_engagement_features for definitions
-    #   and ascertainment-bias rationale.
+    #   f_eng_n_encounters_pre_index_1y is the only f_eng_* column; see
+    #   pasc.features.extended.extract_engagement_features.
     #
     # Naming convention:
     #   baseline_antony_eng  = Antony A-E + f_eng_*   (engagement-only lift)
@@ -2694,12 +2525,13 @@ def assemble_enhanced_feature_matrix(
     ff["mechsig_immuno"] = [c for c in all_mech_cols if "_immuno_" in c or "_enh_immuno_" in c]
     ff["mechsig_endo"]   = [c for c in all_mech_cols if "_endo_"   in c or "_enh_endo_"   in c]
     ff["mechsig_exploratory"] = [c for c in all_mech_cols if "_exploratory_" in c or "_expl_" in c]
+    ff["symptom_proxies"] = [c for c in all_mech_cols if is_symptom_proxy(c)]
 
     # Sanity: every binary indicator column must be routed into exactly one
     # mechanism family (or the exploratory bucket).  Fail loudly if any are
     # unrouted -- that would silently lose features at training time.
     routed = set(ff["mechsig_viral"]) | set(ff["mechsig_immuno"]) \
-             | set(ff["mechsig_endo"]) | set(ff["mechsig_exploratory"])
+             | set(ff["mechsig_endo"]) | set(ff["mechsig_exploratory"]) | set(ff["symptom_proxies"])
     unrouted = [c for c in all_mech_cols if c not in routed]
     if unrouted:
         raise AssertionError(
@@ -2738,7 +2570,7 @@ def assemble_enhanced_feature_matrix(
         ff["temporal_trends"] = trend_cols
         for c in trend_cols:
             if "_delta_" in c:
-                continue  # continuous delta — leave as float (NaN handled downstream)
+                continue  # continuous delta: missing values are imputed in the training data
             result[c] = result[c].fillna(0).astype("int8")
     else:
         ff["temporal_trends"] = []
@@ -2747,7 +2579,8 @@ def assemble_enhanced_feature_matrix(
     if composite_df is not None and not composite_df.empty:
         result = result.merge(composite_df, on="person_id", how="left")
         comp_cols = [c for c in composite_df.columns if c.startswith("f_comp_")]
-        ff["composites"] = comp_cols
+        ff["composites"] = [c for c in comp_cols if not is_symptom_proxy(c)]
+        ff["symptom_proxies"] += [c for c in comp_cols if is_symptom_proxy(c)]
     else:
         ff["composites"] = []
 
@@ -2758,7 +2591,8 @@ def assemble_enhanced_feature_matrix(
         for c in td_cols:
             result[c] = result[c].fillna(0).astype("int8")
         # Append to composites family so they get routed by _route_composites_to_mechanism
-        ff["composites"] = ff.get("composites", []) + td_cols
+        ff["composites"] = ff.get("composites", []) + [c for c in td_cols if not is_symptom_proxy(c)]
+        ff["symptom_proxies"] += [c for c in td_cols if is_symptom_proxy(c)]
 
     # Merge cross-window summaries
     all_xw_cols = []
@@ -2770,43 +2604,13 @@ def assemble_enhanced_feature_matrix(
             result[c] = result[c].fillna(0).astype("int8")
     ff["cross_window_summaries"] = all_xw_cols
 
-    # Fill NaN for numeric features (missing-indicator pattern)
+    # "Not measured" means 0 for the measured flags, abnormal flags and counts.  Every
+    # other laboratory, blood-count and composite column keeps its missing values: they
+    # are imputed with the median of the training sample (pasc.modeling.pipeline), never
+    # with a median over the whole cohort.
     for col in all_lab_cols + all_cbc_cols:
-        if col.endswith("_measured") or col.endswith("_abnormal_any") or col.endswith("_abnormal_count"):
+        if col.endswith(("_measured", "_abnormal_any", "_abnormal_count")):
             result[col] = result[col].fillna(0)
-        elif col in result.columns:
-            # Add missing indicator for numeric columns
-            miss_col = f"{col}_miss"
-            if miss_col not in result.columns:
-                result[miss_col] = result[col].isna().astype("int8")
-            # Impute with median
-            median_val = result[col].median()
-            if pd.isna(median_val):
-                median_val = 0.0
-            result[col] = result[col].fillna(median_val)
-
-    # Fill NaN for continuous composite features (severity scores, ratios)
-    continuous_comp_suffixes = ("_score", "_ratio")
-    for col in ff.get("composites", []):
-        if col in result.columns and any(col.endswith(s) for s in continuous_comp_suffixes):
-            miss_col = f"{col}_miss"
-            if miss_col not in result.columns:
-                result[miss_col] = result[col].isna().astype("int8")
-            median_val = result[col].median()
-            if pd.isna(median_val):
-                median_val = 0.0
-            result[col] = result[col].fillna(median_val)
-
-    # Fill NaN for continuous temporal trend delta features
-    for col in ff.get("temporal_trends", []):
-        if col in result.columns and "_delta_" in col:
-            miss_col = f"{col}_miss"
-            if miss_col not in result.columns:
-                result[miss_col] = result[col].isna().astype("int8")
-            median_val = result[col].median()
-            if pd.isna(median_val):
-                median_val = 0.0
-            result[col] = result[col].fillna(median_val)
 
     # Summary
     total = 0

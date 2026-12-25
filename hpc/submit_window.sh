@@ -17,6 +17,8 @@
 # PASC_ACTIVE_CONFIGS from the environment). LSF_WALL overrides the 48:00 wall time.
 # One job per window and configuration (shorter jobs, more parallel):
 #   for W in ...; do for C in baseline_ext mechsig_all ...; do PASC_ACTIVE_CONFIGS=$C hpc/submit_window.sh $W; done; done
+# all_iterations.csv then holds only the rows of the job that finished last. When all jobs are done, rebuild it
+# (fits nothing): PASC_REEXTRACT=0 PASC_SKIP_EXISTING=1 python scripts/run_main_analysis.py
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,12 +26,12 @@ source "$HERE/env.sh"
 [[ -f "$HERE/env.local.sh" ]] && source "$HERE/env.local.sh"
 
 W="${1:?usage: hpc/submit_window.sh <window>  e.g. 0_21}"
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 bsub -P "$LSF_ALLOCATION" \
      -J "mechsig_${W}${PASC_ACTIVE_CONFIGS:+_${PASC_ACTIVE_CONFIGS//,/+}}" \
-     -o "$REPO_DIR/logs/mechsig_${W}_%J.out" \
-     -e "$REPO_DIR/logs/mechsig_${W}_%J.err" \
+     -o "$LOG_DIR/mechsig_${W}_%J.out" \
+     -e "$LOG_DIR/mechsig_${W}_%J.err" \
      -W "${LSF_WALL:-48:00}" -M 64000 -n 16 -q "$LSF_QUEUE" \
      -R "span[hosts=1]" -R "rusage[mem=64000]" \
      "source ~/.bashrc; conda activate $CONDA_ENV; \

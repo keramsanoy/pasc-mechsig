@@ -10,7 +10,7 @@
 #   hpc/submit_nested.sh smoke      # 3 splits of every job type at w0_90 into _smoke/, then the tables
 #   hpc/submit_nested.sh all        # every job, submitted in the priority order of the analysis:
 #                                   #   1 combined set (arms A and B), 2 viral / immuno / endo,
-#                                   #   3 _no_td / _no_eng, 4 early / late index periods, 6 arm C (all candidates)
+#                                   #   3 _no_td / _no_eng / _sym (symptom proxies added), 4 early / late index periods, 6 arm C (all candidates)
 #                                   # each LightGBM job waits for the random-forest job whose selections it uses
 #   hpc/submit_nested.sh one <job name> <dependency or -> <run_nested.py arguments...>
 #   hpc/submit_nested.sh subtypes-smoke  # symptom groups (Table S17): 3 splits per group into _smoke/, then tables
@@ -30,15 +30,15 @@ TARGET="${1:?usage: hpc/submit_nested.sh smoke|all|one <name> <dependency|-> <ar
 WINDOWS="w0_21 w0_30 w0_60 w0_90 w30_60 w60_90"
 EXPECT="${PASC_NESTED_EXPECT:-168345,2102}"
 STRICT=0
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 # submit <job name> <dependency or -> <command>; prints the LSF job id
 submit() {
     local name="$1" dep="$2" cmd="$3" dep_args=()
     [[ "$dep" != "-" && -n "$dep" ]] && dep_args=(-w "$dep")
     bsub -P "$LSF_ALLOCATION" -J "$name" "${dep_args[@]}" \
-         -o "$REPO_DIR/logs/${name}_%J.out" \
-         -e "$REPO_DIR/logs/${name}_%J.err" \
+         -o "$LOG_DIR/${name}_%J.out" \
+         -e "$LOG_DIR/${name}_%J.err" \
          -W "${LSF_WALL:-24:00}" -M 32000 -n 16 -q "$LSF_QUEUE" \
          -R "span[hosts=1]" -R "rusage[mem=32000]" \
          "source ~/.bashrc; conda activate $CONDA_ENV; \
@@ -51,7 +51,7 @@ submit() {
 
 RUN="python scripts/run_nested.py"
 SETS="mechsig_viral mechsig_immuno mechsig_endo"
-SENS="mechsig_all_no_td mechsig_all_no_eng"
+SENS="mechsig_all_no_td mechsig_all_no_eng mechsig_all_sym"
 
 all() {
     # 1. combined set: random forest arm A (the three clinical references) and arm B, then LightGBM
@@ -91,10 +91,10 @@ all() {
 smoke() {
     local R="$RUN --windows w0_90"
     PASC_NESTED_MAX_ITERS="${PASC_NESTED_MAX_ITERS:-3}" submit nested_smoke - \
-        "$R --configs mechsig_all,mechsig_all_no_eng --arms A --verify-selection && \
-         $R --configs mechsig_all,mechsig_all_no_eng --arms B,C && \
+        "$R --configs mechsig_all,mechsig_all_no_eng,mechsig_all_sym --arms A --verify-selection && \
+         $R --configs mechsig_all,mechsig_all_no_eng,mechsig_all_sym --arms B,C && \
          $R --configs mechsig_all --arms A,B --stratum early && \
-         $R --estimator lgbm --configs mechsig_all,mechsig_all_no_eng --arms A,B,C && \
+         $R --estimator lgbm --configs mechsig_all,mechsig_all_no_eng,mechsig_all_sym --arms A,B,C && \
          $R --estimator lgbm --configs mechsig_all --arms A,B --stratum early && \
          python scripts/nested_tables.py --smoke" >/dev/null
 }

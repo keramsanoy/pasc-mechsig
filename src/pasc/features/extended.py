@@ -12,7 +12,6 @@ Does NOT modify any existing modules.
 """
 
 import pandas as pd
-import numpy as np
 
 from pasc.features.antony import (
     extract_comorbidities,
@@ -30,19 +29,50 @@ from pasc.features.indicators import (
     ENDO_INDICATOR_LIST,
 )
 
+from pasc.features.retired import condition_ancestor
+from pasc.config.window import FEATURE_MAX_DAY
 from pasc.config.omop import CDM_SCHEMA  # OMOP schema name; set OMOP_CDM_SCHEMA to override
 
 # Concept IDs (from feature_engineering.py — duplicated here to avoid modifying it)
 BMI_CONCEPT_ID = 3038553
 SBP_CONCEPT_ID = 3004249
 DBP_CONCEPT_ID = 3012888
-SMOKING_OBS_CONCEPT_ID = 1585856
-ALCOHOL_OBS_CONCEPT_ID = 1586197
 SPO2_MEAS_CONCEPT_ID = 3013502
 VENT_MODE_OBS_CONCEPT_ID = 3004921
 ICU_OBS_CONCEPT_ID = 1259883
 ICU_MEAS_CONCEPT_ID = 706367
 INPATIENT_VISIT_CONCEPT_IDS = (9201, 262)
+
+# Smoking and alcohol: structured social-history fields and their answers.  Only the
+# most recent informative answer on or before the index date counts.  "Not asked",
+# "never assessed", "unknown" and "smoker, current status unknown" (4298794) are not
+# informative.  Names are the OMOP concept names; answers in quotation marks are the
+# source answers behind non-standard concepts.
+SMOKING_STATUS_FIELDS = (
+    761009,    # Smoking assessment
+    4062492,   # Tobacco usage screening (used only if there is no smoking assessment that day)
+)
+SMOKING_CURRENT_ANSWERS = (
+    42709996,  # Smokes tobacco daily
+    37395605,  # "Current some day smoker"
+    762498,    # Light tobacco smoker
+    762499,    # Heavy tobacco smoker
+    4005823,   # Tobacco user
+)
+SMOKING_NOT_CURRENT_ANSWERS = (
+    4144272,   # Never smoked tobacco
+    45765920,  # "Never" (tobacco user)
+    4310250,   # Ex-smoker
+    4052032,   # Stopped smoking
+    4184633,   # Passive smoker
+)
+ALCOHOL_STATUS_FIELDS = (37016963,)        # Assessment of alcohol use
+ALCOHOL_CURRENT_ANSWERS = (45766930,)      # Admits alcohol use ("Yes")
+ALCOHOL_NOT_CURRENT_ANSWERS = (
+    45772705,  # "No"
+    40298649,  # "Not currently"
+    37204556,  # "Never"
+)
 
 COVID_VAX_ANY_CVX = [
     724907, 724906, 702866, 702678, 724904, 702676, 724905,
@@ -50,6 +80,15 @@ COVID_VAX_ANY_CVX = [
 ]
 COVID_VAX_MRNA_CVX = [724907, 724906, 702678, 702676, 702677, 905420]
 COVID_VAX_VECTOR_CVX = [702866, 724905]
+# First COVID-19 vaccination in the United States outside of trials
+COVID_VAX_FIRST_DATE = "2020-12-14"
+# A source name counts as COVID-19 vaccine if it contains "covid" and one of these words
+COVID_VAX_MRNA_WORDS = ("pfizer", "biontech", "comirnaty", "moderna", "spikevax")
+COVID_VAX_VECTOR_WORDS = ("janssen", "johnson", "astrazeneca", "vaxzevria")
+COVID_VAX_OTHER_WORDS = ("vaccin", "vacc", "novavax")
+
+# Whole words that identify an intensive care unit in care-site names and source values
+ICU_WORDS = ("icu", "micu", "sicu", "picu", "cicu", "ccu", "intensive", "critical care")
 
 # Serology (SARS-CoV-2 antibody) concept IDs
 SARS_COV2_AB_LOINCS = [
@@ -79,26 +118,50 @@ SARS_COV2_AB_EQUIVOCAL_CONCEPT_IDS = (
     45877990,  # Inconclusive   (LA9663-1)
 )
 
-# Anti-N (nucleocapsid) and anti-S (spike) specific LOINCs for N-vs-S contrast.
-# Anti-N rises only after natural infection; anti-S rises after vaccination OR
-# infection. High anti-N with low anti-S suggests recent/persistent antigen
-# (unusual given most MSHS patients are vaccinated → high anti-S baseline).
-# If a LOINC is absent from the local data, the feature will simply be zero
-# with a missing indicator at the assembly step.
-SARS_COV2_N_AB_LOINCS = [
-    "94720-0",   # SARS-CoV-2 N Ab
-    "94504-8",   # SARS-CoV-2 N IgG
-    "94761-4",   # SARS-CoV-2 N IgG titer
-    "94506-3",   # SARS-CoV-2 N IgM
-    "96118-2",   # SARS-CoV-2 N IgG (Abbott Architect, widely used at MSHS)
-]
-SARS_COV2_S_AB_LOINCS = [
-    "94509-7",   # SARS-CoV-2 S IgG
-    "94551-9",   # SARS-CoV-2 S IgG titer
-    "96831-0",   # SARS-CoV-2 S1 IgG
-    "94507-1",   # SARS-CoV-2 S IgM
-    "94505-5",   # SARS-CoV-2 IgG titer (S-based in most quant assays)
-]
+
+def _any_like(expr, patterns):
+    """SQL condition: lower-case ``expr`` matches one of the LIKE patterns."""
+    return "(" + " OR ".join(f"LOWER({expr}) LIKE '{p}'" for p in patterns) + ")"
+
+
+def _has_word(expr, words):
+    """SQL condition: ``expr`` contains one of ``words`` as a whole word.
+
+    Separators are turned into spaces first, so 'A_ICU_B' and '(CCU)'
+    match while 'difficulty' and 'occupational' do not.
+    """
+    text = f"LOWER({expr})"
+    for sep in "_/()-.,;:[]":
+        text = f"REPLACE({text}, '{sep}', ' ')"
+    text = f"(' ' || {text} || ' ')"
+    return "(" + " OR ".join(f"{text} LIKE '% {w} %'" for w in words) + ")"
+
+
+def _status_sql(flag, fields, current, not_current):
+    """Two CTEs: the most recent informative status of a social-history field as 0/1."""
+    ids = lambda xs: ", ".join(str(x) for x in xs)
+    priority = " ".join(f"WHEN {f} THEN {i}" for i, f in enumerate(fields))
+    return f"""
+    {flag}_ranked AS (
+        SELECT
+            c.person_id,
+            CASE WHEN o.value_as_concept_id IN ({ids(current)}) THEN 1 ELSE 0 END AS is_current,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.person_id
+                ORDER BY o.observation_date DESC,
+                         CASE o.observation_concept_id {priority} END,
+                         CASE WHEN o.value_as_concept_id IN ({ids(current)}) THEN 0 ELSE 1 END
+            ) AS rn
+        FROM cohort c
+        JOIN {CDM_SCHEMA}.observation o
+          ON o.person_id = c.person_id
+         AND o.observation_date <= c.covid_index_date
+         AND o.observation_concept_id IN ({ids(fields)})
+         AND o.value_as_concept_id IN ({ids(tuple(current) + tuple(not_current))})
+    ),
+    {flag}_last AS (
+        SELECT person_id, is_current AS {flag} FROM {flag}_ranked WHERE rn = 1
+    )"""
 
 
 # ============================================================================
@@ -109,6 +172,9 @@ def extract_ext_bmi_bp_lifestyle(cur):
     """
     Extract BMI, blood pressure, and lifestyle features from the pre-index
     window (on or before covid_index_date).
+
+    f_ext_smoking_any and f_ext_alcohol_any are 1 only for current use according to the
+    most recent informative status; former, never and not recorded are 0.
 
     References '#antony_cohort' temp table.
 
@@ -183,39 +249,22 @@ def extract_ext_bmi_bp_lifestyle(cur):
         FROM dbp_ranked WHERE rn = 1
     ),
 
-    life_flags AS (
-        SELECT
-            c.person_id,
-            MAX(CASE WHEN o.observation_concept_id = {SMOKING_OBS_CONCEPT_ID}
-                       OR LOWER(o.observation_source_value) LIKE '%smok%'
-                       OR LOWER(o.observation_source_value) LIKE '%tobacco%'
-                 THEN 1 ELSE 0 END) AS f_ext_smoking_any,
-            MAX(CASE WHEN o.observation_concept_id = {ALCOHOL_OBS_CONCEPT_ID}
-                       OR LOWER(o.observation_source_value) LIKE '%alcohol%'
-                 THEN 1 ELSE 0 END) AS f_ext_alcohol_any
-        FROM cohort c
-        LEFT JOIN {CDM_SCHEMA}.observation o
-          ON o.person_id = c.person_id
-         AND o.observation_date <= c.covid_index_date
-         AND (o.observation_concept_id IN ({SMOKING_OBS_CONCEPT_ID}, {ALCOHOL_OBS_CONCEPT_ID})
-              OR LOWER(o.observation_source_value) LIKE '%smok%'
-              OR LOWER(o.observation_source_value) LIKE '%tobacco%'
-              OR LOWER(o.observation_source_value) LIKE '%alcohol%')
-        GROUP BY c.person_id
-    )
+{_status_sql("f_ext_smoking_any", SMOKING_STATUS_FIELDS, SMOKING_CURRENT_ANSWERS, SMOKING_NOT_CURRENT_ANSWERS)},
+{_status_sql("f_ext_alcohol_any", ALCOHOL_STATUS_FIELDS, ALCOHOL_CURRENT_ANSWERS, ALCOHOL_NOT_CURRENT_ANSWERS)}
 
     SELECT
         c.person_id,
         b.f_ext_bmi_last,
         s.f_ext_sbp_last,
         d.f_ext_dbp_last,
-        lf.f_ext_smoking_any,
-        lf.f_ext_alcohol_any
+        COALESCE(sm.f_ext_smoking_any, 0) AS f_ext_smoking_any,
+        COALESCE(al.f_ext_alcohol_any, 0) AS f_ext_alcohol_any
     FROM cohort c
     LEFT JOIN bmi_last b  ON b.person_id = c.person_id
     LEFT JOIN sbp_last s  ON s.person_id = c.person_id
     LEFT JOIN dbp_last d  ON d.person_id = c.person_id
-    LEFT JOIN life_flags lf ON lf.person_id = c.person_id
+    LEFT JOIN f_ext_smoking_any_last sm ON sm.person_id = c.person_id
+    LEFT JOIN f_ext_alcohol_any_last al ON al.person_id = c.person_id
     """
 
     df = _fetch_df(cur, sql, "Querying BMI/BP/lifestyle")
@@ -230,7 +279,8 @@ def extract_ext_bmi_bp_lifestyle(cur):
 def extract_ext_acute_severity(cur):
     """
     Extract acute COVID severity features (hospitalization, ICU, SpO2,
-    ventilation) from the acute phase window.
+    ventilation) from the acute phase window.  Inpatient visits are cut at
+    FEATURE_MAX_DAY days after the index date, so nothing later is used.
 
     References '#antony_cohort' temp table.
 
@@ -247,20 +297,30 @@ def extract_ext_acute_severity(cur):
         FROM "#antony_cohort"
     ),
 
-    acute_inpatient_visits AS (
+    inpatient_visits AS (
         SELECT
             c.person_id,
+            c.acute_start,
             vo.visit_occurrence_id,
             vo.care_site_id,
             vo.visit_start_date,
-            COALESCE(vo.visit_end_date, vo.visit_start_date) AS visit_end_date,
-            (DAYS_BETWEEN(vo.visit_start_date, COALESCE(vo.visit_end_date, vo.visit_start_date)) + 1) AS los_days
+            CASE WHEN COALESCE(vo.visit_end_date, vo.visit_start_date) > ADD_DAYS(c.covid_index_date, {FEATURE_MAX_DAY})
+                 THEN ADD_DAYS(c.covid_index_date, {FEATURE_MAX_DAY})
+                 ELSE COALESCE(vo.visit_end_date, vo.visit_start_date) END AS visit_end_date
         FROM cohort c
         JOIN {CDM_SCHEMA}.visit_occurrence vo
           ON vo.person_id = c.person_id
          AND vo.visit_concept_id IN ({inp_visit_ids})
          AND vo.visit_start_date <= c.acute_end
-         AND COALESCE(vo.visit_end_date, vo.visit_start_date) >= c.acute_start
+         AND vo.visit_start_date <= ADD_DAYS(c.covid_index_date, {FEATURE_MAX_DAY})
+    ),
+
+    acute_inpatient_visits AS (
+        SELECT
+            person_id, visit_occurrence_id, care_site_id, visit_start_date, visit_end_date,
+            (DAYS_BETWEEN(visit_start_date, visit_end_date) + 1) AS los_days
+        FROM inpatient_visits
+        WHERE visit_end_date >= acute_start
     ),
 
     hosp_agg AS (
@@ -279,7 +339,7 @@ def extract_ext_acute_severity(cur):
         SELECT
             c.person_id,
             MAX(CASE WHEN o.observation_concept_id = {ICU_OBS_CONCEPT_ID}
-                       OR LOWER(o.observation_source_value) LIKE '%icu%'
+                       OR {_has_word("o.observation_source_value", ICU_WORDS)}
                  THEN 1 ELSE 0 END) AS f_ext_icu_obs
         FROM cohort c
         LEFT JOIN acute_inpatient_visits aiv
@@ -288,7 +348,7 @@ def extract_ext_acute_severity(cur):
           ON o.person_id = c.person_id
          AND o.observation_date BETWEEN aiv.visit_start_date AND aiv.visit_end_date
          AND (o.observation_concept_id = {ICU_OBS_CONCEPT_ID}
-              OR LOWER(o.observation_source_value) LIKE '%icu%')
+              OR {_has_word("o.observation_source_value", ICU_WORDS)})
         GROUP BY c.person_id
     ),
 
@@ -316,12 +376,7 @@ def extract_ext_acute_severity(cur):
             c.person_id,
             MAX(
                 CASE
-                    WHEN LOWER(cs.care_site_name) LIKE '%icu%'
-                      OR LOWER(cs.care_site_name) LIKE '%intensive%'
-                      OR LOWER(cs.care_site_name) LIKE '%critical care%'
-                      OR LOWER(cs.care_site_name) LIKE '%micu%'
-                      OR LOWER(cs.care_site_name) LIKE '%sicu%'
-                      OR LOWER(cs.care_site_name) LIKE '%ccu%'
+                    WHEN {_has_word("cs.care_site_name", ICU_WORDS)}
                     THEN 1 ELSE 0
                 END
             ) AS f_ext_icu_site_kw
@@ -488,13 +543,20 @@ def add_ext_variant_wave(cohort_df):
 
 def extract_ext_vaccination(cur):
     """
-    Extract pre-index vaccination features.
+    Extract pre-index COVID-19 vaccination features.
+
+    A record counts if its concept is a COVID-19 vaccine or its source name contains
+    "covid" and a vaccine word or maker, and if it was given on or after
+    COVID_VAX_FIRST_DATE and before the index date.
     References '#antony_cohort' temp table.
     """
     print("\n[Ext] Extracting vaccination features...")
 
     def _sql_in(int_list):
         return ", ".join(str(x) for x in int_list)
+
+    src = "de.drug_source_value"
+    contains = lambda words: _any_like(src, [f"%{w}%" for w in words])
 
     sql = f"""
     WITH cohort AS (
@@ -521,32 +583,18 @@ def extract_ext_vaccination(cur):
         SELECT
             c.person_id,
             de.drug_exposure_start_date AS vax_date,
-            CASE WHEN vm.concept_id IS NOT NULL
-                   OR LOWER(de.drug_source_value) LIKE '%pfizer%'
-                   OR LOWER(de.drug_source_value) LIKE '%biontech%'
-                   OR LOWER(de.drug_source_value) LIKE '%comirnaty%'
-                   OR LOWER(de.drug_source_value) LIKE '%moderna%'
-                   OR LOWER(de.drug_source_value) LIKE '%spikevax%'
+            CASE WHEN vm.concept_id IS NOT NULL OR {contains(COVID_VAX_MRNA_WORDS)}
                  THEN 1 ELSE 0 END AS has_mrna,
-            CASE WHEN vv.concept_id IS NOT NULL
-                   OR LOWER(de.drug_source_value) LIKE '%janssen%'
-                   OR LOWER(de.drug_source_value) LIKE '%johnson%'
-                   OR LOWER(de.drug_source_value) LIKE '%astrazeneca%'
-                   OR LOWER(de.drug_source_value) LIKE '%vaxzevria%'
+            CASE WHEN vv.concept_id IS NOT NULL OR {contains(COVID_VAX_VECTOR_WORDS)}
                  THEN 1 ELSE 0 END AS has_vector
         FROM cohort c
         JOIN {CDM_SCHEMA}.drug_exposure de
           ON de.person_id = c.person_id
          AND de.drug_exposure_start_date < c.covid_index_date
+         AND de.drug_exposure_start_date >= '{COVID_VAX_FIRST_DATE}'
          AND (de.drug_concept_id IN (SELECT concept_id FROM vax_any)
-              OR LOWER(de.drug_source_value) LIKE '%covid%vaccin%'
-              OR LOWER(de.drug_source_value) LIKE '%pfizer%'
-              OR LOWER(de.drug_source_value) LIKE '%moderna%'
-              OR LOWER(de.drug_source_value) LIKE '%comirnaty%'
-              OR LOWER(de.drug_source_value) LIKE '%spikevax%'
-              OR LOWER(de.drug_source_value) LIKE '%janssen%'
-              OR LOWER(de.drug_source_value) LIKE '%johnson%'
-              OR LOWER(de.drug_source_value) LIKE '%novavax%')
+              OR (LOWER({src}) LIKE '%covid%'
+                  AND {contains(COVID_VAX_MRNA_WORDS + COVID_VAX_VECTOR_WORDS + COVID_VAX_OTHER_WORDS)}))
         LEFT JOIN vax_mrna vm   ON vm.concept_id = de.drug_concept_id
         LEFT JOIN vax_vector vv ON vv.concept_id = de.drug_concept_id
     ),
@@ -594,6 +642,12 @@ def extract_ext_additional_symptoms(cur):
     """
     print("\n[Ext] Extracting additional acute symptoms...")
 
+    hierarchy = condition_ancestor(cur)
+
+    def below(ids):
+        return (f"SELECT descendant_concept_id FROM {hierarchy} x "
+                f"WHERE ancestor_concept_id IN ({ids})")
+
     sql = f"""
     WITH cohort AS (
         SELECT person_id, acute_start, acute_end
@@ -607,17 +661,23 @@ def extract_ext_additional_symptoms(cur):
          AND co.condition_start_date BETWEEN c.acute_start AND c.acute_end
     ),
     symptom_ancestors AS (
-        SELECT ac.person_id, ca.ancestor_concept_id
+        SELECT ac.person_id, ac.condition_concept_id, ca.ancestor_concept_id
         FROM acute_conditions ac
-        JOIN {CDM_SCHEMA}.concept_ancestor ca
+        JOIN {hierarchy} ca
           ON ca.descendant_concept_id = ac.condition_concept_id
     )
     SELECT
         c.person_id,
-        MAX(CASE WHEN sa.ancestor_concept_id IN (315078, 77670)          THEN 1 ELSE 0 END) AS f_ext_sym_palpitations,
-        MAX(CASE WHEN sa.ancestor_concept_id IN (46271045, 4107230, 443432) THEN 1 ELSE 0 END) AS f_ext_sym_neurocog,
-        MAX(CASE WHEN sa.ancestor_concept_id IN (436962, 435524)         THEN 1 ELSE 0 END) AS f_ext_sym_insomnia,
-        MAX(CASE WHEN sa.ancestor_concept_id IN (444070)                 THEN 1 ELSE 0 END) AS f_ext_sym_tachycardia
+        MAX(CASE WHEN sa.ancestor_concept_id = 315078 THEN 1 ELSE 0 END) AS f_ext_sym_palpitations,
+        -- Neurocognitive disorder, impaired cognition; without dementia and intellectual disability
+        MAX(CASE WHEN sa.ancestor_concept_id IN (46271045, 443432)
+                  AND sa.condition_concept_id NOT IN ({below("4182210, 40277917")})
+                 THEN 1 ELSE 0 END) AS f_ext_sym_neurocog,
+        MAX(CASE WHEN sa.ancestor_concept_id = 436962 THEN 1 ELSE 0 END) AS f_ext_sym_insomnia,
+        -- Tachycardia; without atrial fibrillation and atrial flutter
+        MAX(CASE WHEN sa.ancestor_concept_id = 444070
+                  AND sa.condition_concept_id NOT IN ({below("313217, 314665")})
+                 THEN 1 ELSE 0 END) AS f_ext_sym_tachycardia
     FROM cohort c
     LEFT JOIN symptom_ancestors sa ON sa.person_id = c.person_id
     GROUP BY c.person_id
@@ -678,7 +738,7 @@ def extract_ext_chronic_infections(cur):
             bc.person_id,
             ca.ancestor_concept_id
         FROM baseline_conditions bc
-        JOIN {CDM_SCHEMA}.concept_ancestor ca
+        JOIN {condition_ancestor(cur)} ca
           ON ca.descendant_concept_id = bc.condition_concept_id
     )
     SELECT
@@ -701,33 +761,24 @@ def extract_ext_chronic_infections(cur):
 
 def extract_ext_serology(cur, include_tested_flag=False):
     """
-    Extract 6 SARS-CoV-2 serology baseline features from OMOP measurement.
+    Extract SARS-CoV-2 serology features from OMOP measurement.
 
-    Extracts for all cohort patients from #antony_cohort, using post-index
-    records to characterize baseline serological status.
+    Uses all antibody results up to the end of the acute window (acute_end), including
+    results before the index date, but nothing after it.
 
-    Measures:
-      - f_ext_sars_cov2_ab_ever_positive: Any positive interpretation
-      - f_ext_sars_cov2_ab_ever_negative: Any negative interpretation
-      - f_ext_sars_cov2_ab_wave_at_first_positive: Wave category at first positive date
-      - f_ext_sars_cov2_ab_titer_log_max: Max log-titer harmonized per assay
-      - f_ext_sars_cov2_ab_titer_log_at_index: Log-titer closest to COVID index date
-      - f_ext_sars_cov2_ab_n_tests: Count of serology measurements
+      - f_ext_sars_cov2_ab_ever_positive: any positive interpretation
+      - f_ext_sars_cov2_ab_ever_negative: any negative interpretation
+      - f_ext_sars_cov2_ab_wave_at_first_positive: period (1-6) of the first positive
+        result, 0 without a positive result
+      - f_ext_sars_cov2_ab_n_tests: number of results with an interpretation
+      - f_ext_sars_cov2_ab_n_titer_measurements: number of numeric results above 0
 
-    Gate: value_as_concept_id IS NOT NULL OR value_as_number IS NOT NULL
+    Titer values themselves are not used: the assays are not on a common scale.
 
     Args:
         cur: HANA cursor with `"#antony_cohort"` populated.
-        include_tested_flag: If True, emit an additional binary column
-            `f_ext_sars_cov2_ab_tested` = 1 iff any baseline serology row was
-            observed for the patient. This separates the *decision-to-measure*
-            node from the *measured-value* nodes in the DAG (detection-bias
-            control); RF can split on the testing-decision axis without
-            leaning on the test-count covariate.
-
-    Returns:
-        DataFrame with person_id + 6 feature columns (+ `f_ext_sars_cov2_ab_tested`
-        when `include_tested_flag=True`).
+        include_tested_flag: If True, add `f_ext_sars_cov2_ab_tested` = 1 for patients
+            with at least one interpreted result.
     """
     print("\n[Ext] Extracting SARS-CoV-2 serology features...")
 
@@ -735,382 +786,67 @@ def extract_ext_serology(cur, include_tested_flag=False):
     pos_ids = ",".join(str(x) for x in SARS_COV2_AB_POSITIVE_CONCEPT_IDS)
     neg_ids = ",".join(str(x) for x in SARS_COV2_AB_NEGATIVE_CONCEPT_IDS)
 
-    # Query interpretation (serostatus) and basic aggregations.
-    # Time-window guard: serology rows may come from any time up to the end of
-    # the acute window (acute_end). This allows prior-history titers to be used
-    # as baseline information but prevents leakage from follow-up after the
-    # acute phase (e.g., post-PASC antibody draws).
-    sql_interp = f"""
+    sql = f"""
     WITH cohort AS (
-        SELECT person_id, covid_index_date, acute_end
+        SELECT person_id, acute_end
         FROM "#antony_cohort"
     ),
 
-    serology_raw AS (
+    serology AS (
         SELECT
             c.person_id,
             m.measurement_date,
-            m.measurement_source_concept_id,
-            m.value_as_concept_id,
-            CAST(m.value_as_number AS DOUBLE) AS value_num,
-            ABS(DAYS_BETWEEN(m.measurement_date, c.covid_index_date)) AS days_from_index
+            CASE WHEN m.value_as_concept_id IN ({pos_ids}) THEN 1 ELSE 0 END AS is_positive,
+            CASE WHEN m.value_as_concept_id IN ({neg_ids}) THEN 1 ELSE 0 END AS is_negative,
+            CASE WHEN CAST(m.value_as_number AS DOUBLE) > 0 THEN 1 ELSE 0 END AS has_titer
         FROM cohort c
         JOIN {CDM_SCHEMA}.measurement m
           ON m.person_id = c.person_id
-         AND (m.value_as_concept_id IS NOT NULL OR m.value_as_number IS NOT NULL)
          AND m.measurement_date <= c.acute_end
         JOIN {CDM_SCHEMA}.concept cm
           ON cm.concept_id = m.measurement_concept_id
          AND UPPER(cm.concept_code) IN ({loinc_codes})
-    ),
-
-    interpretation AS (
-        SELECT
-            person_id,
-            CASE
-                WHEN value_as_concept_id IN ({pos_ids}) THEN 1
-                WHEN value_as_concept_id IN ({neg_ids}) THEN 0
-                ELSE NULL
-            END AS interp_code
-        FROM serology_raw
-    ),
-
-    first_positive_date AS (
-        SELECT
-            person_id,
-            MIN(measurement_date) AS first_pos_date
-        FROM serology_raw s
-        WHERE EXISTS (
-            SELECT 1 FROM interpretation i
-            WHERE i.person_id = s.person_id AND i.interp_code = 1
-        )
-        GROUP BY person_id
-    ),
-
-    wave_assignment AS (
-        SELECT
-            fp.person_id,
-            CASE
-                WHEN fp.first_pos_date >= '2020-02-09' AND fp.first_pos_date <= '2020-08-30' THEN 1
-                WHEN fp.first_pos_date >= '2020-08-31' AND fp.first_pos_date <= '2021-06-20' THEN 2
-                WHEN fp.first_pos_date >= '2021-06-21' AND fp.first_pos_date <= '2021-10-31' THEN 3
-                WHEN fp.first_pos_date >= '2021-11-01' AND fp.first_pos_date <= '2022-03-06' THEN 4
-                WHEN fp.first_pos_date >= '2022-03-07' AND fp.first_pos_date <= '2022-07-18' THEN 5
-                ELSE 6
-            END AS wave_category
-        FROM first_positive_date fp
-    ),
-
-    interp_agg AS (
-        SELECT
-            person_id,
-            MAX(CASE WHEN interp_code = 1 THEN 1 ELSE 0 END) AS has_positive,
-            MAX(CASE WHEN interp_code = 0 THEN 1 ELSE 0 END) AS has_negative,
-            COUNT(*) AS n_tests
-        FROM interpretation
-        WHERE interp_code IS NOT NULL
-        GROUP BY person_id
     ),
 
     agg AS (
         SELECT
-            c.person_id,
-            COALESCE(ia.has_positive, 0) AS f_ext_sars_cov2_ab_ever_positive,
-            COALESCE(ia.has_negative, 0) AS f_ext_sars_cov2_ab_ever_negative,
-            COALESCE(wa.wave_category, 0) AS f_ext_sars_cov2_ab_wave_at_first_positive,
-            COALESCE(ia.n_tests, 0) AS f_ext_sars_cov2_ab_n_tests
-        FROM cohort c
-        LEFT JOIN interp_agg ia ON ia.person_id = c.person_id
-        LEFT JOIN wave_assignment wa ON wa.person_id = c.person_id
+            person_id,
+            MAX(is_positive) AS ever_positive,
+            MAX(is_negative) AS ever_negative,
+            MIN(CASE WHEN is_positive = 1 THEN measurement_date END) AS first_positive_date,
+            SUM(is_positive + is_negative) AS n_tests,
+            SUM(has_titer) AS n_titer_measurements
+        FROM serology
+        GROUP BY person_id
     )
 
-    SELECT * FROM agg
-    """
-
-    df_interp = _fetch_df(cur, sql_interp, "Querying SARS-CoV-2 serology interpretation")
-    df_interp.columns = [c.lower() for c in df_interp.columns]
-
-    # Query titers separately for per-assay z-score computation in Python.
-    # Same time-window guard as sql_interp: cap at acute_end to avoid leaking
-    # post-acute follow-up serology into a baseline predictor.
-    sql_titers = f"""
-    WITH cohort AS (
-        SELECT person_id, covid_index_date, acute_end
-        FROM "#antony_cohort"
-    ),
-
-    serology_raw AS (
-        SELECT
-            c.person_id,
-            m.measurement_date,
-            m.measurement_source_concept_id,
-            CAST(m.value_as_number AS DOUBLE) AS value_num,
-            c.covid_index_date
-        FROM cohort c
-        JOIN {CDM_SCHEMA}.measurement m
-          ON m.person_id = c.person_id
-         AND m.value_as_number IS NOT NULL
-         AND m.measurement_date <= c.acute_end
-        JOIN {CDM_SCHEMA}.concept cm
-          ON cm.concept_id = m.measurement_concept_id
-         AND UPPER(cm.concept_code) IN ({loinc_codes})
-    )
-
-    SELECT
-        person_id,
-        measurement_date,
-        measurement_source_concept_id,
-        value_num,
-        covid_index_date
-    FROM serology_raw
-    WHERE value_num > 0
-    """
-
-    df_titers = _fetch_df(cur, sql_titers, None)
-    if not df_titers.empty:
-        df_titers.columns = [c.lower() for c in df_titers.columns]
-        df_titers["measurement_date"] = pd.to_datetime(df_titers["measurement_date"])
-        df_titers["covid_index_date"] = pd.to_datetime(df_titers["covid_index_date"])
-        df_titers["days_from_index"] = (
-            df_titers["measurement_date"] - df_titers["covid_index_date"]
-        ).dt.days.abs()
-        df_titers["log_value"] = np.log(np.maximum(df_titers["value_num"].astype(float), 1e-10))
-
-    # Compute per-assay z-scores in Python
-    titer_max_by_person = {}
-    titer_closest_by_person = {}
-    titer_slope_by_person = {}
-    titer_n_meas_by_person = {}
-
-    if not df_titers.empty:
-        # Signed days (negative = before index) for slope regression
-        df_titers["signed_days"] = (
-            df_titers["measurement_date"] - df_titers["covid_index_date"]
-        ).dt.days.astype(float)
-
-        for person_id, group in df_titers.groupby('person_id'):
-            z_scores_all = []
-            closest_z = 0.0
-
-            for assay_id, assay_data in group.groupby('measurement_source_concept_id'):
-                log_vals = assay_data['log_value'].values
-                mean_log = np.mean(log_vals)
-                std_log = np.std(log_vals, ddof=0)
-
-                if std_log > 0:
-                    z = (log_vals - mean_log) / std_log
-                else:
-                    z = np.zeros_like(log_vals)
-
-                z_scores_all.extend(z)
-
-                # Find closest to index
-                idx_closest = assay_data['days_from_index'].idxmin()
-                if idx_closest in assay_data.index:
-                    val_closest = assay_data.loc[idx_closest, 'log_value']
-                    closest_z = (val_closest - mean_log) / std_log if std_log > 0 else 0
-
-            titer_max_by_person[person_id] = float(np.max(z_scores_all)) if z_scores_all else 0.0
-            titer_closest_by_person[person_id] = closest_z
-
-            # Titer count and slope (regression of log_value on signed_days)
-            titer_n_meas_by_person[person_id] = int(len(group))
-            if len(group) >= 2 and group["signed_days"].nunique() >= 2:
-                try:
-                    slope = float(np.polyfit(
-                        group["signed_days"].values,
-                        group["log_value"].values,
-                        1,
-                    )[0])
-                except (np.linalg.LinAlgError, ValueError):
-                    slope = 0.0
-                titer_slope_by_person[person_id] = slope
-            else:
-                titer_slope_by_person[person_id] = 0.0
-
-    # Add titer features to interpretation dataframe
-    df_interp['f_ext_sars_cov2_ab_titer_log_max'] = df_interp['person_id'].map(
-        lambda x: titer_max_by_person.get(x, 0.0)
-    ).fillna(0.0)
-
-    df_interp['f_ext_sars_cov2_ab_titer_log_at_index'] = df_interp['person_id'].map(
-        lambda x: titer_closest_by_person.get(x, 0.0)
-    ).fillna(0.0)
-
-    df_interp['f_ext_sars_cov2_ab_titer_log_slope'] = df_interp['person_id'].map(
-        lambda x: titer_slope_by_person.get(x, 0.0)
-    ).fillna(0.0)
-
-    df_interp['f_ext_sars_cov2_ab_n_titer_measurements'] = df_interp['person_id'].map(
-        lambda x: titer_n_meas_by_person.get(x, 0)
-    ).fillna(0).astype(int)
-
-    # ---- Anti-N vs anti-S quantitative contrast ----
-    # Per-assay z-score, averaged within N-LOINC group and S-LOINC group per
-    # patient, then contrasted. If either LOINC group has no data for a patient
-    # the corresponding feature is 0 (with the composite contrast treated
-    # as missing-equivalent, i.e. 0).
-    n_loincs = ",".join(f"'{lc}'" for lc in SARS_COV2_N_AB_LOINCS)
-    s_loincs = ",".join(f"'{lc}'" for lc in SARS_COV2_S_AB_LOINCS)
-    sql_ns_titers = f"""
-    WITH cohort AS (
-        SELECT person_id, covid_index_date, acute_end
-        FROM "#antony_cohort"
-    )
     SELECT
         c.person_id,
-        m.measurement_source_concept_id AS assay_id,
-        CAST(m.value_as_number AS DOUBLE) AS value_num,
-        CASE WHEN UPPER(cm.concept_code) IN ({n_loincs}) THEN 'N'
-             WHEN UPPER(cm.concept_code) IN ({s_loincs}) THEN 'S'
-             ELSE NULL END AS ab_type
+        COALESCE(a.ever_positive, 0) AS f_ext_sars_cov2_ab_ever_positive,
+        COALESCE(a.ever_negative, 0) AS f_ext_sars_cov2_ab_ever_negative,
+        CASE
+            WHEN a.first_positive_date IS NULL THEN 0
+            WHEN a.first_positive_date BETWEEN '2020-02-09' AND '2020-08-30' THEN 1
+            WHEN a.first_positive_date BETWEEN '2020-08-31' AND '2021-06-20' THEN 2
+            WHEN a.first_positive_date BETWEEN '2021-06-21' AND '2021-10-31' THEN 3
+            WHEN a.first_positive_date BETWEEN '2021-11-01' AND '2022-03-06' THEN 4
+            WHEN a.first_positive_date BETWEEN '2022-03-07' AND '2022-07-18' THEN 5
+            ELSE 6
+        END AS f_ext_sars_cov2_ab_wave_at_first_positive,
+        COALESCE(a.n_tests, 0) AS f_ext_sars_cov2_ab_n_tests,
+        COALESCE(a.n_titer_measurements, 0) AS f_ext_sars_cov2_ab_n_titer_measurements
     FROM cohort c
-    JOIN {CDM_SCHEMA}.measurement m
-      ON m.person_id = c.person_id
-     AND m.value_as_number IS NOT NULL
-     AND m.measurement_date <= c.acute_end
-    JOIN {CDM_SCHEMA}.concept cm
-      ON cm.concept_id = m.measurement_concept_id
-     AND UPPER(cm.concept_code) IN ({n_loincs}, {s_loincs})
-    WHERE m.value_as_number > 0
+    LEFT JOIN agg a ON a.person_id = c.person_id
     """
-    df_ns = _fetch_df(cur, sql_ns_titers, "Querying anti-N / anti-S titers")
-    if not df_ns.empty:
-        df_ns.columns = [c.lower() for c in df_ns.columns]
-        df_ns["log_value"] = np.log(np.maximum(df_ns["value_num"].astype(float), 1e-10))
+    df = _fetch_df(cur, sql, "Querying SARS-CoV-2 serology")
+    cols = [c for c in df.columns if c.startswith("f_ext_")]
+    df[cols] = df[cols].fillna(0).astype(int)
 
-        # Per-assay z across all patients (within-assay normalization)
-        def _z_within_assay(g):
-            mu = g["log_value"].mean()
-            sd = g["log_value"].std(ddof=0)
-            g = g.copy()
-            g["z"] = (g["log_value"] - mu) / sd if sd and sd > 0 else 0.0
-            return g
-
-        df_ns = df_ns.groupby("assay_id", group_keys=False).apply(_z_within_assay)
-
-        n_z = (df_ns[df_ns["ab_type"] == "N"]
-               .groupby("person_id")["z"].mean()
-               .rename("f_ext_sars_cov2_anti_n_igg_z"))
-        s_z = (df_ns[df_ns["ab_type"] == "S"]
-               .groupby("person_id")["z"].mean()
-               .rename("f_ext_sars_cov2_anti_s_igg_z"))
-        # Capture data-availability and N/S phenotype sets BEFORE the merge so
-        # that "z==0.0 because no data" is distinguished from "z==0.0 because
-        # the patient's value is at the per-assay mean."
-        has_n_ids = set(n_z.index)
-        has_s_ids = set(s_z.index)
-        n_pos_ids = set(n_z.index[n_z > 0])  # N-titer above per-assay mean => infection-exposed
-        s_pos_ids = set(s_z.index[s_z > 0])  # S-titer above per-assay mean
-        df_interp = df_interp.merge(n_z, on="person_id", how="left")
-        df_interp = df_interp.merge(s_z, on="person_id", how="left")
-    else:
-        df_interp["f_ext_sars_cov2_anti_n_igg_z"] = 0.0
-        df_interp["f_ext_sars_cov2_anti_s_igg_z"] = 0.0
-        has_n_ids = set()
-        has_s_ids = set()
-        n_pos_ids = set()
-        s_pos_ids = set()
-
-    df_interp["f_ext_sars_cov2_anti_n_igg_z"] = df_interp["f_ext_sars_cov2_anti_n_igg_z"].fillna(0.0)
-    df_interp["f_ext_sars_cov2_anti_s_igg_z"] = df_interp["f_ext_sars_cov2_anti_s_igg_z"].fillna(0.0)
-    df_interp["f_ext_sars_cov2_anti_n_minus_s_z"] = (
-        df_interp["f_ext_sars_cov2_anti_n_igg_z"]
-        - df_interp["f_ext_sars_cov2_anti_s_igg_z"]
-    )
-
-    # ---- Task 1: N-vs-S compositional immunoprofile flags ----
-    # Motivated by Carreño et al. Nat Commun 2024: anti-NP vs anti-spike
-    # divergence (vaccine-spike-only induction + faster NP waning) makes the
-    # NP/spike composition informative above either marker alone.
-    pid = df_interp["person_id"]
-    df_interp["f_ext_sars_cov2_has_n_titer"] = pid.isin(has_n_ids).astype("int8")
-    df_interp["f_ext_sars_cov2_has_s_titer"] = pid.isin(has_s_ids).astype("int8")
-
-    ab_ever_pos = df_interp.get("f_ext_sars_cov2_ab_ever_positive",
-                                pd.Series(0, index=df_interp.index)).fillna(0).astype(int)
-
-    # Vax-only proxy: S-titer present AND no N-titer AND any positive antibody.
-    # NB this is a proxy — absence of N-titer may mean truly NP-negative OR
-    # that NP was simply never assayed. Ambiguity is unavoidable in EHR data.
-    df_interp["f_ext_sars_cov2_immunoprofile_vax_only"] = (
-        pid.isin(has_s_ids) & ~pid.isin(has_n_ids) & (ab_ever_pos == 1)
-    ).astype("int8")
-
-    # Infection-exposed: NP titer above per-assay mean (z > 0).
-    df_interp["f_ext_sars_cov2_immunoprofile_infection"] = pid.isin(n_pos_ids).astype("int8")
-
-    # Breakthrough: both N-titer and S-titer above per-assay mean.
-    df_interp["f_ext_sars_cov2_immunoprofile_breakthrough"] = (
-        pid.isin(n_pos_ids) & pid.isin(s_pos_ids)
-    ).astype("int8")
-
-    # ---- Task 2: wave-stratified antibody-positivity encoding ----
-    # Wave bins reflect the three seroprevalence regimes in Carreño et al.:
-    # (1–2) pre-vaccine low prevalence, (3–4) vaccine rollout + Delta,
-    # (5–6) Omicron-era saturation. Augments (does not replace) ab_ever_positive.
-    wave = df_interp.get("f_ext_sars_cov2_ab_wave_at_first_positive",
-                         pd.Series(0, index=df_interp.index)).fillna(0).astype(int)
-    is_pos = (ab_ever_pos == 1)
-    df_interp["f_ext_sars_cov2_ab_early_wave_positive"] = (is_pos & wave.isin([1, 2])).astype("int8")
-    df_interp["f_ext_sars_cov2_ab_mid_wave_positive"]   = (is_pos & wave.isin([3, 4])).astype("int8")
-    df_interp["f_ext_sars_cov2_ab_late_wave_positive"]  = (is_pos & wave.isin([5, 6])).astype("int8")
-
-    df = df_interp
-
-    # Type hygiene
-    for col in ["f_ext_sars_cov2_ab_ever_positive", "f_ext_sars_cov2_ab_ever_negative"]:
-        if col in df.columns:
-            df[col] = df[col].fillna(0).astype(int)
-
-    for col in ["f_ext_sars_cov2_ab_wave_at_first_positive", "f_ext_sars_cov2_ab_n_tests",
-                "f_ext_sars_cov2_ab_n_titer_measurements"]:
-        if col in df.columns:
-            df[col] = df[col].fillna(0).astype(int)
-
-    for col in ["f_ext_sars_cov2_ab_titer_log_max", "f_ext_sars_cov2_ab_titer_log_at_index",
-                "f_ext_sars_cov2_ab_titer_log_slope",
-                "f_ext_sars_cov2_anti_n_igg_z", "f_ext_sars_cov2_anti_s_igg_z",
-                "f_ext_sars_cov2_anti_n_minus_s_z"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-
-    # Task 4: prevalence sanity check for the N-vs-S compositional +
-    # wave-stratified features added per Carreño et al. 2024.
-    _new_serology_cols = [
-        "f_ext_sars_cov2_has_n_titer",
-        "f_ext_sars_cov2_has_s_titer",
-        "f_ext_sars_cov2_immunoprofile_vax_only",
-        "f_ext_sars_cov2_immunoprofile_infection",
-        "f_ext_sars_cov2_immunoprofile_breakthrough",
-        "f_ext_sars_cov2_ab_early_wave_positive",
-        "f_ext_sars_cov2_ab_mid_wave_positive",
-        "f_ext_sars_cov2_ab_late_wave_positive",
-    ]
-    if len(df) > 0:
-        print("  New serology feature prevalence (Carreño-motivated):")
-        for c in _new_serology_cols:
-            if c in df.columns:
-                n_pos = int(df[c].sum())
-                print(f"    {c}: {n_pos:,} / {len(df):,} ({100*n_pos/len(df):.2f}%)")
-
-    # Optional: detection-bias indicator. Materialized as a separate binary
-    # (1 iff any serology row exists) so the model can split on the
-    # decision-to-measure axis independently of `f_ext_sars_cov2_ab_n_tests`.
     if include_tested_flag:
-        if "f_ext_sars_cov2_ab_n_tests" in df.columns:
-            df["f_ext_sars_cov2_ab_tested"] = (
-                df["f_ext_sars_cov2_ab_n_tests"].fillna(0).astype(int) > 0
-            ).astype("int8")
-        else:
-            df["f_ext_sars_cov2_ab_tested"] = 0
-        n_tested = int(df["f_ext_sars_cov2_ab_tested"].sum())
-        print(f"  Detection-bias indicator (f_ext_sars_cov2_ab_tested): "
-              f"{n_tested:,} / {len(df):,} ({100*n_tested/max(len(df),1):.2f}%)")
+        df["f_ext_sars_cov2_ab_tested"] = (df["f_ext_sars_cov2_ab_n_tests"] > 0).astype("int8")
 
     print(f"  Extracted serology features for {len(df):,} patients")
     return df
-
 
 
 def extract_mechanistic_signals(cur, cohort_df):
@@ -1128,7 +864,7 @@ def extract_mechanistic_signals(cur, cohort_df):
     print("=" * 80)
 
     # Build the window DataFrame for mech_signals_common
-    window_df = cohort_df[["person_id"]].copy()
+    window_df = cohort_df[["person_id", "covid_index_date"]].copy()
     window_df["postcovid_window_start"] = pd.to_datetime(cohort_df["acute_start"])
     window_df["postcovid_window_end"] = pd.to_datetime(cohort_df["acute_end"])
     window_df = window_df.drop_duplicates(subset=["person_id"])
@@ -1189,31 +925,15 @@ def _apply_type_hygiene(df, ext_cols, flag_cols):
 # Step 5: Healthcare-engagement control features (ascertainment adjustment)
 # ============================================================================
 
-from pasc.config.omop import CDM_SCHEMA as CDM  # OMOP schema name; set OMOP_CDM_SCHEMA to override
-
-# Primary-care provider specialty concepts (OMOP)
-_PCP_SPECIALTY_CONCEPTS = (
-    38004446,   # General Practice
-    38004489,   # Internal Medicine
-    38004479,   # Family Medicine
-)
-
 def extract_engagement_features(cur, cohort_df):
     """
-    Extract healthcare-engagement control features (Step 5).
+    Extract the healthcare-engagement control: number of visits in the year before the
+    index date (f_eng_n_encounters_pre_index_1y).
 
-    These features soak up the ascertainment pathway so that mechanism
-    features are not rewarded for encoding 'patient had MSHS contact'.
-    Designed to be forced into all model configs (not Boruta-droppable).
-
-    Features:
-        f_eng_n_encounters_pre_index_1y  — MSHS visits in year before index
-        f_eng_has_pcp_pre_index          — any PCP visit in pre-index year
-        f_eng_insurance_commercial       — commercial insurance (one-hot)
-        f_eng_insurance_medicaid         — Medicaid (one-hot)
-        f_eng_insurance_medicare         — Medicare (one-hot)
-        f_eng_insurance_self_pay         — self-pay / uninsured (one-hot)
-        (REMOVED: f_eng_n_encounters_post_acute_1y — leaked by proxying PASC label)
+    It is forced into every configuration from baseline_ext onward (never dropped by
+    Boruta), so that mechanism features are not rewarded for encoding contact with the
+    health system.  Counts from the acute window or later are not used, because they
+    follow the testing and coding of the outcome itself.
 
     Args:
         cur: Active HANA cursor (with `"#antony_cohort"` temp table populated).
@@ -1222,129 +942,26 @@ def extract_engagement_features(cur, cohort_df):
     Returns:
         (engagement_df, engagement_cols)
     """
-    print("\n  Extracting healthcare-engagement control features...")
+    print("\n  Extracting healthcare-engagement control feature...")
+    col = "f_eng_n_encounters_pre_index_1y"
 
-    pids = cohort_df[["person_id"]].drop_duplicates()
-
-    # --- f_eng_n_encounters_pre_index_1y ---
-    sql_pre = f"""
+    sql = f"""
     SELECT
         ac.person_id,
-        COUNT(DISTINCT vo.visit_occurrence_id) AS f_eng_n_encounters_pre_index_1y
+        COUNT(DISTINCT vo.visit_occurrence_id) AS {col}
     FROM "#antony_cohort" ac
-    JOIN {CDM}.visit_occurrence vo
+    JOIN {CDM_SCHEMA}.visit_occurrence vo
       ON vo.person_id = ac.person_id
      AND vo.visit_start_date BETWEEN ADD_DAYS(ac.covid_index_date, -365) AND ADD_DAYS(ac.covid_index_date, -1)
     GROUP BY ac.person_id
     """
-    print("    Pre-index encounters (1y)...")
-    cur.execute(sql_pre)
-    pre_enc = pd.DataFrame(cur.fetchall(), columns=[d[0].lower() for d in cur.description])
+    visits = _fetch_df(cur, sql, "Pre-index encounters (1y)")
 
-    # --- f_eng_has_pcp_pre_index ---
-    # Join visit_occurrence → provider → care_site (or use provider specialty)
-    sql_pcp = f"""
-    SELECT DISTINCT ac.person_id, 1 AS f_eng_has_pcp_pre_index
-    FROM "#antony_cohort" ac
-    JOIN {CDM}.visit_occurrence vo
-      ON vo.person_id = ac.person_id
-     AND vo.visit_start_date BETWEEN ADD_DAYS(ac.covid_index_date, -365) AND ADD_DAYS(ac.covid_index_date, -1)
-    JOIN {CDM}.provider pr
-      ON pr.provider_id = vo.provider_id
-    WHERE pr.specialty_concept_id IN ({', '.join(str(c) for c in _PCP_SPECIALTY_CONCEPTS)})
-    """
-    print("    PCP visits pre-index...")
-    cur.execute(sql_pcp)
-    pcp_df = pd.DataFrame(cur.fetchall(), columns=[d[0].lower() for d in cur.description])
-
-    # --- Insurance type (from payer_plan_period) ---
-    # Use name matching on plan_name since concept mapping varies by site
-    sql_ins = f"""
-    SELECT
-        ac.person_id,
-        pp.payer_source_value
-    FROM "#antony_cohort" ac
-    JOIN {CDM}.payer_plan_period pp
-      ON pp.person_id = ac.person_id
-     AND pp.payer_plan_period_start_date <= ac.covid_index_date
-     AND (pp.payer_plan_period_end_date >= ac.covid_index_date
-          OR pp.payer_plan_period_end_date IS NULL)
-    """
-    print("    Insurance type...")
-    try:
-        cur.execute(sql_ins)
-        ins_raw = pd.DataFrame(cur.fetchall(), columns=[d[0].lower() for d in cur.description])
-    except Exception as e:
-        print(f"    WARNING: payer_plan_period query failed ({e}); insurance features will be 0")
-        ins_raw = pd.DataFrame(columns=["person_id", "payer_source_value"])
-
-    # Classify insurance by name matching
-    ins_df = pids.copy()
-    ins_df["f_eng_insurance_commercial"] = 0
-    ins_df["f_eng_insurance_medicaid"] = 0
-    ins_df["f_eng_insurance_medicare"] = 0
-    ins_df["f_eng_insurance_self_pay"] = 0
-
-    if not ins_raw.empty:
-        ins_raw["payer_source_value"] = ins_raw["payer_source_value"].fillna("").str.upper()
-        for pid, group in ins_raw.groupby("person_id"):
-            vals = " ".join(group["payer_source_value"].tolist())
-            mask = ins_df["person_id"] == pid
-            if "MEDICAID" in vals:
-                ins_df.loc[mask, "f_eng_insurance_medicaid"] = 1
-            if "MEDICARE" in vals:
-                ins_df.loc[mask, "f_eng_insurance_medicare"] = 1
-            if any(k in vals for k in ("COMMERCIAL", "PPO", "HMO", "AETNA", "CIGNA",
-                                        "UNITED", "BLUE", "ANTHEM", "EMPIRE")):
-                ins_df.loc[mask, "f_eng_insurance_commercial"] = 1
-            if any(k in vals for k in ("SELF", "UNINSURED", "CHARITY", "NO INSURANCE")):
-                ins_df.loc[mask, "f_eng_insurance_self_pay"] = 1
-
-    # NOTE: f_eng_n_encounters_post_acute_1y (day 60-425) REMOVED — it directly
-    # proxies the PASC label (patients diagnosed with U09.9 have more visits in
-    # exactly that window, creating textbook ascertainment leakage).
-
-    # NOTE (2026-04 ablation): Acute-window utilization counts REMOVED
-    # (f_eng_n_labs_acute, f_eng_n_distinct_meas_concepts_acute,
-    #  f_eng_n_encounters_acute, f_eng_had_inpatient_acute).
-    # Rationale: these were added as an "ascertainment sponge", but when
-    # forced into the feature matrix they acted as near-sufficient statistics
-    # for any mechanistic test/indicator (a patient with 50+ labs in the acute
-    # window has trivially had CRP / D-dimer / NLR / etc. measured). SHAP on
-    # baseline_ext at w0_21 showed f_eng_n_encounters_acute, f_eng_n_labs_acute,
-    # and f_eng_n_distinct_meas_concepts_acute as the top-ranked features,
-    # inflating baseline_ext AUROC from ~0.71 (baseline_antony) to ~0.82 and
-    # leaving zero marginal lift for any mechsig_* config. They are dropped
-    # entirely rather than merely un-forced because the prevalence filter
-    # would not remove them (continuous counts) and Boruta keeps them since
-    # they are strongly label-correlated via ascertainment, not biology.
-
-    # --- Assemble ---
-    result = pids.copy()
-    result = result.merge(pre_enc, on="person_id", how="left")
-    result = result.merge(pcp_df, on="person_id", how="left")
-    result = result.merge(ins_df, on="person_id", how="left")
-
-    engagement_cols = [
-        "f_eng_n_encounters_pre_index_1y",
-        "f_eng_has_pcp_pre_index",
-        "f_eng_insurance_commercial",
-        "f_eng_insurance_medicaid",
-        "f_eng_insurance_medicare",
-        "f_eng_insurance_self_pay",
-    ]
-
-    for col in engagement_cols:
-        if col not in result.columns:
-            result[col] = 0
-        result[col] = result[col].fillna(0).astype(int)
-
-    print(f"    Engagement features: {len(engagement_cols)} columns for {len(result):,} patients")
-    for col in engagement_cols:
-        n_nonzero = (result[col] > 0).sum()
-        print(f"      {col:45s}: {n_nonzero:6,} non-zero ({100*n_nonzero/len(result):.1f}%)")
-
-    return result[["person_id"] + engagement_cols], engagement_cols
+    result = cohort_df[["person_id"]].drop_duplicates().merge(visits, on="person_id", how="left")
+    result[col] = result[col].fillna(0).astype(int)
+    n_nonzero = (result[col] > 0).sum()
+    print(f"      {col:45s}: {n_nonzero:6,} non-zero ({100*n_nonzero/len(result):.1f}%)")
+    return result[["person_id", col]], [col]
 
 
 # ============================================================================

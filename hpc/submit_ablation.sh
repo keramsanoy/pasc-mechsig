@@ -27,12 +27,12 @@ source "$HERE/env.sh"
 W="${1:?usage: hpc/submit_ablation.sh <window>  e.g. w0_90}"
 EST="${PASC_ABLATION_ESTIMATOR:-rf}"
 TAG="ablation${EST/#rf/}"; TAG="${TAG/lgbm/_lgbm}"
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 bsub -P "$LSF_ALLOCATION" \
      -J "${TAG}_${W}${PASC_ABLATION_CONFIGS:+_${PASC_ABLATION_CONFIGS//,/+}}" \
-     -o "$REPO_DIR/logs/${TAG}_${W}_%J.out" \
-     -e "$REPO_DIR/logs/${TAG}_${W}_%J.err" \
+     -o "$LOG_DIR/${TAG}_${W}_%J.out" \
+     -e "$LOG_DIR/${TAG}_${W}_%J.err" \
      -W "${LSF_WALL:-24:00}" -M 32000 -n 16 -q "$LSF_QUEUE" \
      -R "span[hosts=1]" -R "rusage[mem=32000]" \
      "source ~/.bashrc; conda activate $CONDA_ENV; \

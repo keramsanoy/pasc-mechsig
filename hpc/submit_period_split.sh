@@ -34,12 +34,12 @@ WAIT=()
 if [[ "$EST" == "lgbm" && "${PASC_PERIOD_WAIT_RF:-0}" == "1" ]]; then
     WAIT=(-w "done(period_rf_${S}_${W}${SMOKE})")
 fi
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 bsub -P "$LSF_ALLOCATION" \
      -J "$NAME" "${WAIT[@]}" \
-     -o "$REPO_DIR/logs/${NAME}_%J.out" \
-     -e "$REPO_DIR/logs/${NAME}_%J.err" \
+     -o "$LOG_DIR/${NAME}_%J.out" \
+     -e "$LOG_DIR/${NAME}_%J.err" \
      -W "${LSF_WALL:-24:00}" -M 32000 -n 16 -q "$LSF_QUEUE" \
      -R "span[hosts=1]" -R "rusage[mem=32000]" \
      "source ~/.bashrc; conda activate $CONDA_ENV; \

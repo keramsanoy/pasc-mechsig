@@ -3,7 +3,7 @@
 Analysis code for the article
 
 > **Incremental value of mechanism-informed electronic health record features for predicting
-> post-acute sequelae of COVID-19.** Ebner et al. Manuscript; the full citation is added on
+> diagnosed post-acute sequelae of COVID-19.** Ebner et al. Manuscript; the full citation is added on
 > publication.
 
 and for the Master's thesis it grew out of, *Predicting Post-Acute Sequelae of COVID-19 from
@@ -27,35 +27,57 @@ to repeat the analysis. See [Data access](#data-access).
 
 ## Models compared
 
-The article's models (Fig. 1c) and their names in the code:
+**Primary analysis: the strictly nested comparison.** The article's models and their names in the code:
 
 | Article | Code | Columns | Feature selection |
 |---|---|---|---|
 | Reproduced baseline | configuration `baseline_antony` | the Antony et al. feature families A–E | Boruta on that set |
-| Reselected clinical model (extended baseline) | configuration `baseline_ext` | the columns Boruta kept from the clinical candidates alone | Boruta on `baseline_ext` |
-| Mechanism model | configuration `mechsig_all` (combined feature set), `mechsig_viral`, `mechsig_immuno` or `mechsig_endo`; arm `full` of the fixed-selection comparison | the clinical and mechanism columns Boruta kept for that configuration | Boruta on clinical and mechanism candidates together |
-| Matched clinical model | arm `base` of the fixed-selection comparison | only the clinical columns of that same selection | none: the mechanism model's selection is held fixed |
-
-Each model gets its own median imputation and hyperparameter search, fitted on training rows
-only. Per split and metric the three models of Fig. 1c give
+| Extended baseline | configuration `baseline_ext`; arm A of the nested analysis | the columns Boruta kept from the clinical candidates alone | Boruta on `baseline_ext` |
+| Mechanism model | arm B of the nested analysis, for `mechsig_all` (combined feature set), `mechsig_viral`, `mechsig_immuno` or `mechsig_endo` | every column of the extended baseline, plus the accepted mechanism columns | a second Boruta run on the extended baseline's columns and the mechanism candidates; it decides on the mechanism columns only |
 
 ```
-mechanism contribution (primary) = mechanism − matched
-changed selection                = matched − reselected
-net effect                       = mechanism − reselected = mechanism contribution + changed selection
+mechanism contribution (primary) = mechanism model − extended baseline = B − A
 ```
 
-In the code and its output files these are `ablation_lift`, `reselection` and `original_lift`.
+It is computed per split and metric, and the article reports the median of these paired differences
+over the 100 splits. `scripts/run_nested.py` fits the arms and `scripts/nested_tables.py` writes the
+tables. See [below](#primary-comparison-strictly-nested-incremental-analysis).
+
+**Secondary analysis: joint selection and the matched clinical model** (Supplementary Table S14).
+Boruta runs once on the clinical and mechanism candidates together. The resulting mechanism model is
+compared with two clinical models:
+
+| Model | Code | Columns |
+|---|---|---|
+| Mechanism model, joint selection | configuration `mechsig_*` of the main run; arm `full` of the fixed-selection comparison | the clinical and mechanism columns Boruta kept |
+| Matched clinical model | arm `base` of the fixed-selection comparison | only the clinical columns of that same selection |
+| Reselected clinical model | configuration `baseline_ext` | the extended baseline above |
+
+```
+mechanism − matched    = contribution with the selection held fixed   (ablation_lift)
+matched − reselected   = changed selection                            (reselection)
+mechanism − reselected = net effect, the sum of the two               (original_lift)
+```
+
+The names in brackets are those used in the code and its output files.
+
+In both analyses each model gets its own median imputation and hyperparameter search on the balanced
+training rows.
 
 The clinical candidates (`baseline_ext`) are the Antony et al. families plus the routine extension
-and six healthcare-engagement controls: the pre-index encounter count, any primary-care visit in the
-year before the index date, and four insurance categories. They are forced past the prevalence
-filter and Boruta into every model whose configuration contains them, which is every model except
-the reproduced baseline and the `_no_eng` refits.
+and one healthcare-engagement control, the number of visits in the year before the index date. It is
+forced past the prevalence filter and Boruta into every model whose configuration contains it, which is
+every model except the reproduced baseline and the `_no_eng` refits.
 `mechsig_viral`, `mechsig_immuno` and `mechsig_endo` add one mechanism feature set each to
 `baseline_ext`. `mechsig_all` adds all three, plus the mast-cell indicators and the multisystem
-count. The sensitivity refits `_no_td` drop the temporal composites and `_no_eng` drop all six
-engagement controls.
+count. Three sensitivity configurations change one thing each: `_no_td` drops the temporal composites,
+`_no_eng` drops the engagement control, and `mechsig_all_sym` adds the symptom proxies to `mechsig_all`.
+The symptom proxies are features of respiratory and gastrointestinal symptoms and their work-up. They are
+no evidence of a mechanism, so they belong to no mechanism set.
+
+The models do not use an indicator for an index date outside the five variant waves, because it mostly
+encoded follow-up time and the adoption of PASC coding, nor a post-acute encounter count, because it leaked
+the outcome.
 
 ## System requirements
 
@@ -117,12 +139,12 @@ The patient data cannot be shared, so the demo is the unit-test suite. It runs o
 and needs no database:
 
 ```bash
-python -m pytest                  # 50 tests, about 7 minutes
-python -m pytest -m "not slow"    # 44 tests, under a minute: skips the six complete Boruta + SHAP repeats
+python -m pytest                  # 103 tests, about 4 minutes with four cores
+python -m pytest -m "not slow"    # 97 tests, about a minute: skips the six complete Boruta + SHAP repeats
 ```
 
-Expected output is `50 passed` (plus library warnings). The times are from a clean install of the
-pinned packages on the machine used for the analysis. The tests run
+Expected output is `103 passed` (plus library warnings). The times are from the machine used for the
+analysis. The tests run
 
 * one complete modelling repeat: stratified split, 1:1 undersampling, prevalence filter, Boruta,
   median imputation, grid-searched random forest and SHAP,
@@ -133,8 +155,9 @@ pinned packages on the machine used for the analysis. The tests run
   column of arm A and adds only mechanism columns, and its tables, including the symptom-group
   withholding list read from `run_symptom_groups.py`,
 * the paired Wilcoxon tests with Benjamini–Hochberg correction and the calibration measures,
-* the configuration builder and the mechanism-indicator catalogue against the published feature
-  definitions.
+* the complete feature extraction on a small synthetic OMOP database (`tests/fake_omop.py`), with one test
+  per rule: units, troponin ratios, "new" diagnoses, no record after day 90, whole-word matching,
+* the configuration builder, the indicator counts, and the published feature tables against the code.
 
 ## Reproducing the analyses
 
@@ -145,32 +168,51 @@ the steps that query the database. Everything else runs from the cached feature 
 | | Analysis | Command | Output | In the article |
 |---|---|---|---|---|
 | 1 | (db) cohort table | `make cohort` | `cohort_parquets/combined_strict_all_patients.parquet` | |
-| 2 | (db) feature matrices for the six windows | `make extract` | `cohort_parquets/enhanced_<window>_strict_*` | |
-| 3 | every configuration with its own Boruta selection, 100 splits: reproduced baseline, extended baseline, mechanism models, SHAP values | `make model` | `results/main/perc97/` | |
-| 4 | paired differences between the configurations of step 3 | `make tests-paired` | `results/main/perc97/paired_wilcoxon_bh.csv` | Supplementary Table S9 |
-| 5 | primary comparison, mechanism against matched clinical model, random forest: the combined and the three named feature sets, and the sensitivity refits | `make ablation` | `results/ablation/perc97/` | Fig. 2, Table 3, Supplementary Tables S10–S12 |
-| 6 | the same with LightGBM for the combined feature set and its sensitivity refits, with the LightGBM reselected clinical model | `make ablation-lgbm` | `results/ablation_lgbm/perc97/` | Fig. 2, Table 3, Supplementary Table S13 |
-| 7 | three models of Fig. 1c for both estimators, decomposed (fits nothing) | `make decomposition` | `results/ablation/perc97/decomposition/` | Table 3, Supplementary Table S14 |
-| 8 | the three named feature sets with LightGBM | see [below](#individual-mechanism-sets-with-lightgbm) | `results/lgbm_robustness_sets/` | Fig. 2, Supplementary Table S13 |
-| 9 | index-period sensitivity analysis, random forest, then LightGBM | `make period-split`, then `make period-split-lgbm` | `results/ablation/perc97/period_split/` | Supplementary Table S15 |
-| 10 | (db once) exploratory subtype analysis at days 0–90 | `make symptom-groups` | `results/symptom_groups/` | Supplementary Table S17 |
-| 11 | (db once) cohort characteristics and flow diagram | `make descriptives` | `results/descriptives/` | Table 1, Fig. 1a, Supplementary Table S1 |
-| 12 | values of Fig. 2, Supplementary Fig. S1 and Supplementary Tables S2 and S16 (fits nothing) | `make paper` | `results/paper/` | see below |
-| 13 | strictly nested incremental analysis, both estimators (needs steps 3 and 6) | `hpc/submit_nested.sh all`, then `make nested-tables`; see [below](#strictly-nested-incremental-analysis) | `results/nested/perc97/`, `results/nested_lgbm/perc97/` | |
-| 14 | nested design on the symptom groups at days 0–90 (needs step 10) | `hpc/submit_nested.sh subtypes`, then `make nested-subtypes-tables`; see [below](#nested-design-on-the-symptom-groups) | `results/nested_subtypes/` | Supplementary Table S17 |
+| 2 | (db) concept check, then the feature matrices for the six windows | `make check-concepts`, then `make extract` | `cohort_parquets/enhanced_<window>_strict_*` | |
+| 3 | every configuration with its own Boruta selection, 100 splits: reproduced baseline, extended baseline, mechanism models, SHAP values | `make model` | `results/main/perc97/` | Supplementary Table S9 and Fig. S1 (random forest) |
+| 4 | paired differences between the configurations of step 3 | `make tests-paired` | `results/main/perc97/paired_wilcoxon_bh.csv` | Supplementary Table S9, paired differences |
+| 5 | secondary comparison, mechanism against matched clinical model, random forest: the combined and the three named feature sets, and the sensitivity refits | `make ablation` | `results/ablation/perc97/` | Supplementary Table S14, through step 7 |
+| 6 | the same with LightGBM for the combined feature set and its sensitivity refits, with the LightGBM reselected clinical model | `make ablation-lgbm` | `results/ablation_lgbm/perc97/` | Supplementary Table S14, through step 7 |
+| 7 | mechanism, matched and reselected clinical model for both estimators, decomposed (fits nothing) | `make decomposition` | `results/ablation/perc97/decomposition/` | Supplementary Table S14 |
+| 8 | secondary comparison for the three named feature sets with LightGBM | see [below](#individual-mechanism-sets-with-lightgbm) | `results/lgbm_robustness_sets/` | not in the article |
+| 9 | secondary comparison inside each index period, random forest, then LightGBM; cohort and first PASC codes per period | `make period-split`, then `make period-split-lgbm` | `results/ablation/perc97/period_split/` | only the cohort and coding counts per period in the text; they need no model (`make period-split-tables`) |
+| 10 | (db once) matrix, labels and joint-selection models of the exploratory subtype analysis at days 0–90 | `make symptom-groups` | `results/symptom_groups/` | input of step 13 |
+| 11 | (db once) cohort characteristics and flow diagram | `make descriptives` | `results/descriptives/`, `results/paper/table_s1_cohort.csv` | Table 1, Fig. 1a, Supplementary Table S1 |
+| 12 | **primary comparison**, strictly nested: mechanism model against extended baseline, both estimators, all feature sets, sensitivity refits, index periods and SHAP (needs steps 3 and 6) | `hpc/submit_nested.sh all`, then `make nested-tables`; see [below](#primary-comparison-strictly-nested-incremental-analysis) | `results/nested/perc97/`, `results/nested_lgbm/perc97/` | Fig. 2, Supplementary Fig. S2, Supplementary Tables S9 (LightGBM), S10–S13, S15 and S16; sensitivity analysis with the symptom proxies |
+| 13 | nested design on the symptom groups at days 0–90 (needs step 10) | `hpc/submit_nested.sh subtypes`, then `make nested-subtypes-tables`; see [below](#nested-design-on-the-symptom-groups) | `results/nested_subtypes/` | Supplementary Table S17 |
+| 14 | figures and tables of the article from the files above (fits nothing) | `make paper` | `results/paper/` | see below |
 
-The feature definitions of Table 2, Supplementary Tables S3–S8 and Supplementary Data 1–3 are in
-`docs/FEATURE_CODINGS_REFERENCE.md` and `src/pasc/features/`.
+The feature definitions are in `src/pasc/features/` and are written out in
+`docs/FEATURE_CODINGS_REFERENCE.md`.
 
-The manuscript's sources contain the values of four items as numbers. These scripts compute them
-(`make paper` runs all four):
+Step 8 and the models of step 9 are not needed for the article. `PASC_COHORT_DIR` and `PASC_RESULTS_DIR` set
+other folders for the matrices and the results; the layout below them stays the same.
+
+The article's nested results come from these files, all written by `scripts/nested_tables.py`
+(steps 12 and 13):
+
+| In the article | File |
+|---|---|
+| Fig. 2, Supplementary Fig. S2, Supplementary Tables S10–S13: B − A per feature set, window, metric and estimator | `results/nested/perc97/nested_vs_baseline_rf_lgbm.csv`; medians of each arm in `nested_absolute_medians.csv` |
+| Supplementary Table S9, extended baseline with LightGBM | `results/nested/perc97/nested_absolute_medians.csv` |
+| Sensitivity analysis with the symptom proxies: configuration `mechsig_all_sym` | `results/nested/perc97/nested_vs_baseline_rf_lgbm.csv` |
+| Captions of Supplementary Tables S11, S14 and S15: splits without a mechanism feature, clinical features Boruta would have rejected | `results/nested/perc97/nested_mech_counts_per_split.csv` |
+| Supplementary Table S15: B − A per index period | `results/nested/perc97/nested_period_rf_lgbm.csv` |
+| Supplementary Table S16 and the mechanism shares in the Results | `results/nested/perc97/nested_shap_top10.csv` and `nested_shap_mechanism_share.csv` |
+| Supplementary Table S17 | `results/nested_subtypes/nested_subtypes_summary.csv` |
+
+`make paper` runs these scripts:
 
 | Script | Reads | In the article |
 |---|---|---|
-| `scripts/make_fig2.py` | `results/lgbm_robustness_sets/mech_vs_matched_rf_lgbm.csv` (step 8): writes the pgfplots source of the figure (compile with pdflatex) and the LaTeX table of the three named feature sets against the matched clinical model, both estimators | Fig. 2 and the supplementary table of the individual feature sets |
-| `scripts/make_fig_s1.py` | `results/main/perc97/all_iterations.csv` (step 3): median and quartiles of AUROC and AUPRC of the reproduced and extended baseline per window | Supplementary Fig. S1 |
-| `scripts/make_table_s2.py` | the measured flags of the feature matrices in `cohort_parquets/` (step 2): % of patients without a recorded result per analyte and window. **Needs the patient-level data.** | Supplementary Table S2 |
-| `scripts/make_table_s16.py` | `results/main/perc97/<window>/strict/shap_mechsig_all_RF.csv` (step 3): top 10 features of the combined mechanism model at days 0–90 by mean \|SHAP\| over the 100 splits, with the number of splits that selected each; and per window the mechanism share, the share of total mean \|SHAP\| on mechanism features, with mechanism and clinical columns taken per split from `results/ablation/perc97/<window>/strict/ablation_columns_mechsig_all.json` (step 5) | Supplementary Table S16 and the mechanism shares in the Results |
+| `scripts/make_fig2.py` | the tables of `scripts/nested_tables.py` (step 12) | Fig. 2, Supplementary Fig. S2, Supplementary Table S11 |
+| `scripts/make_fig_s1.py` | `results/main/perc97/all_iterations.csv` (step 3) | Supplementary Fig. S1 |
+| `scripts/make_table_s2.py` | the feature matrices in `cohort_parquets/` (step 2). **Needs the patient-level data.** | Supplementary Table S2 |
+| `scripts/make_feature_catalog.py` | the feature code only | Supplementary Tables S4–S8, Supplementary Data 1–3 |
+| `scripts/make_table_s16.py` | the SHAP output of the nested run (step 12) | Supplementary Table S16 |
+
+`make descriptives` runs `scripts/make_table_s1.py` (Supplementary Table S1 and, as a selection of its rows,
+Table 1) and `scripts/make_consort.py` (Fig. 1a). The figures are LaTeX files (pgfplots).
 
 The article reports medians, interquartile ranges and the share of positive splits, without
 hypothesis tests, because the test sets of the 100 splits overlap. The Wilcoxon and
@@ -192,9 +234,9 @@ allocation, queue and conda environment there. `hpc/env.local.sh` is git-ignored
 
 For every window (w0-21, w0-30, w0-60, w0-90, w30-60, w60-90, in days after the COVID-19 index
 date) `run_main_analysis.py` extracts every feature inside that window: the Antony et al. families A–E,
-the six blocks of extended covariates, the six engagement controls, the 70 binary indicators of the
-three mechanism feature sets, the six-column laboratory summaries, the CBC-derived indices, the composites, and
-the temporal-divergence composites gated by `max_window_end_day`. The matrix is cached as
+the six blocks of extended covariates, the engagement control, the 66 binary indicators of the
+three mechanism feature sets, the four mast-cell indicators, the symptom proxies, the six-column laboratory summaries, the CBC-derived indices, the composites, and
+the temporal-divergence composites from sub-windows that lie inside the window. The matrix is cached as
 `cohort_parquets/enhanced_<window>_strict_all_patients.parquet` with a `families.json` beside it.
 
 Each configuration is then fitted 100 times with `pasc.modeling.pipeline.run_full_pipeline`.
@@ -202,12 +244,17 @@ Repeat *i* uses seed 42 + 1000·*i* for everything random in it: the stratified 
 undersampling of the training part, the < 1 % prevalence filter, Boruta (50 rounds, 500 trees,
 depth ≤ 7, 97th shadow percentile), median imputation, and the five-fold grid search over
 100/300/500 trees, depth 5/10/20/unlimited and minimum leaf 1/5/10, scored on accuracy. The
-engagement controls are forced past the prevalence filter and Boruta. The index-date calendar
+engagement control is forced past the prevalence filter and Boruta. Laboratory values, blood counts and
+other numeric features without a result stay missing in the matrix, so the imputation sees the training
+sample only. A column without any observed value in the training sample is dropped for that repeat. The index-date calendar
 feature `f_ext_index_year_month` is withheld from modelling. Each repeat records AUROC and AUPRC on
 the untouched, imbalanced test part, the features Boruta kept, the chosen settings, and exact tree
 SHAP values on up to 2,000 test patients.
 
-### Primary comparison: the selection held fixed
+### Secondary comparison: the selection held fixed
+
+This comparison is reported in Supplementary Table S14 only. The primary comparison is the
+[strictly nested analysis](#primary-comparison-strictly-nested-incremental-analysis).
 
 When Boruta runs separately for `mechsig_all` and `baseline_ext`, the difference between the two
 models mixes the mechanism columns with Boruta picking *different clinical columns* when mechanism
@@ -217,8 +264,8 @@ sample, takes the Boruta selection the main run saved for the mechanism configur
 models with the identical protocol (`pasc.modeling.pipeline.fit_and_evaluate`): `full`, every
 selected column (the mechanism model), and `base`, the selected columns that belong to the clinical
 configuration (the matched clinical model). Neither the prevalence filter nor Boruta is re-run.
-Forced engagement controls are in the selection and in the clinical configuration, so both arms
-have them.
+The forced engagement control is in the selection and in the clinical configuration, so both arms
+have it.
 
 The `full` arm repeats the original mechanism fit column for column, so its AUROC and AUPRC must
 equal the saved values. The script checks this for every repeat and aborts otherwise. Each row
@@ -288,12 +335,16 @@ decomposition against the reselected clinical model, and the random-forest value
 
 ### Index-period sensitivity analysis
 
+Supplementary Table S15 of the article is the nested analysis inside each index period
+(`run_nested.py --stratum early|late`, step 12). This section describes the secondary comparison on the
+same two periods.
+
 `scripts/run_period_split.py` asks whether the mechanism contribution holds before and after U09.9 was introduced.
 Patients are split by COVID-19 index date into *early* (before 1 October 2021) and *late* (on or
-after it). Inside each period the primary comparison (`mechsig_all`, mechanism against matched
+after it). Inside each period the secondary comparison (`mechsig_all`, mechanism against matched
 clinical model) is rerun from scratch for all six windows and 100 splits. Repeat *i* uses seed
 42 + 1000·*i* on the period's rows for the stratified 80:20 split and the 1:1 undersampling. The
-< 1 % prevalence filter and Boruta (97th percentile, 50 rounds, 500 trees, engagement controls
+< 1 % prevalence filter and Boruta (97th percentile, 50 rounds, 500 trees, engagement control
 forced) are re-run on that balanced training sample, so the selection is *not* pinned to the main
 run. On that selection the `full` arm (checked to be the fit `run_single_iteration` would make) and
 the `base` arm are each fitted with their own median imputation and grid search and scored on the
@@ -319,7 +370,7 @@ done; done
 python scripts/period_split_tables.py
 ```
 
-### Strictly nested incremental analysis
+### Primary comparison: strictly nested incremental analysis
 
 The fixed-selection comparison holds the mechanism model's selection fixed, so its clinical model is
 the clinical part of a selection made with the mechanism candidates on offer. The nested analysis
@@ -330,14 +381,14 @@ main run:
 | Arm | Columns | Selection |
 |---|---|---|
 | A, baseline | the extended clinical baseline (`baseline_ext`, `_no_td` or `_no_eng`) | Boruta on the clinical candidates alone. Full cohort: the main run's selection, refitted and checked against the saved AUROC and AUPRC. Index periods: refitted inside the period. |
-| B, nested | every column of arm A plus the accepted mechanism columns | prevalence filter and Boruta, with the same settings, seed and forced engagement controls, on arm A's columns plus the configuration's mechanism candidates. Arm A's columns stay in whatever Boruta decides. |
+| B, nested | every column of arm A plus the accepted mechanism columns | prevalence filter and Boruta, with the same settings, seed and the forced engagement control, on arm A's columns plus the configuration's mechanism candidates. Arm A's columns stay in whatever Boruta decides. |
 | C, all candidates (optional) | every column of arm A plus every mechanism candidate | none |
 
 Each arm gets its own median imputation and grid search on the balanced training rows, and all three
 are scored on the same test part. Arm B contains arm A in every split, so B − A is the incremental
 value of the mechanism columns. LightGBM is fitted on the random forest's selections, as in the
-LightGBM comparison. The runs cover `mechsig_all`, the three named sets, `mechsig_all_no_td` and
-`mechsig_all_no_eng` in all six windows with both estimators, `mechsig_all` in the early and late
+LightGBM comparison. The runs cover `mechsig_all`, the three named sets, `mechsig_all_no_td`,
+`mechsig_all_no_eng` and `mechsig_all_sym` in all six windows with both estimators, `mechsig_all` in the early and late
 index periods, SHAP for the nested random forest of `mechsig_all`, and arm C for `mechsig_all`.
 Every split is checked: selection and tuning saw only the balanced training rows and no test patient,
 arm B starts with every column of arm A, and the LightGBM rows use the random forest's patients and
@@ -378,6 +429,22 @@ The tables go to `results/nested_subtypes/`: B − A per split (`nested_subtypes
 group and set the medians of arm A, B − A with its quartiles, the share of splits with B > A and the
 splits without an accepted mechanism column (`nested_subtypes_summary.csv`, no p-values), arm A's
 reproduction (`armA_subtype_reproduction.csv`) and the checks (`nested_subtypes_checks.csv`).
+
+The mechanism candidates here differ from the main analysis in one respect. `make symptom-groups`
+extracts days 0–90 only, and the temporal-divergence composites and the multisystem count need a
+window that starts on or after day 30. They are therefore zero for every patient in this matrix and
+cannot be selected.
+
+### Known issues
+
+* **One step uses the whole cohort before the split**, without the outcome: a drug ingredient becomes a
+  column only if at least 1 % of the whole cohort received it in the window (`extract_acute_drugs`).
+* **Clinical features of inpatients run to discharge.** `compute_acute_window` in
+  `pasc/cohort/antony.py` extends the window of the clinical features (symptoms, drugs, treatment,
+  severity, serology) to the discharge date when that is later than the end of the observation window, but
+  never beyond day 90 after the index date. The mechanism features always end with the window.
+* **SARS-CoV-2 IgG is not specific to the spike protein.** The records do not name the target of most
+  tests, so `SARS_COV2_IGG_MEASURED` means any SARS-CoV-2 IgG test.
 
 ### Switches
 
@@ -425,8 +492,9 @@ results/
   calibration/<config>/                                   predictions (patient-level), metrics, summary
   symptom_groups/                                         run_symptom_groups.py
   descriptives/                                           cohort characteristics
+  extraction_checks/                                      scripts/check_concepts.py: official name and status of every concept; diagnoses the features may miss
   figures/                                                make_thesis_figures.ipynb
-  paper/                                                  make paper: values of Fig. 2, Fig. S1, Tables S2 and S16
+  paper/                                                  make paper: figures, tables and Supplementary Data of the article
   nested/perc97/<window>/strict/{armA,nested,allcand}_<config>.csv   nested analysis, one row per split and arm
   nested/perc97/period_split/<stratum>/<window>/strict/   the same inside each index period
   nested/perc97/nested_*.csv                              scripts/nested_tables.py, both estimators
@@ -443,8 +511,9 @@ fall under the data-use agreement of the site that produced them.
 
 The patient-level data cannot be shared. Access requires an appointment at the Icahn School of
 Medicine at Mount Sinai and inclusion on the governing IRB protocol. The article's Data
-availability statement gives the details. The extract was pulled from AIR·MS on 28 May 2026
-(`pasc.cohort.combined.DATA_CUTOFF`), against OMOP CDM v5.3 with vocabulary release v5.0
+availability statement gives the details. The cohort and outcome labels were built with a data
+cutoff of 28 May 2026 (`pasc.cohort.combined.DATA_CUTOFF`). Features for these patients were
+extracted from AIR·MS on 24 December 2026, against OMOP CDM v5.3 with vocabulary release v5.0
 (27 February 2026).
 
 Two site-specific definitions matter before porting:
@@ -452,8 +521,8 @@ Two site-specific definitions matter before porting:
 * **Outcome label.** AIR·MS has no standard mapping for ICD-10 U09.9. The label uses two
   MSHS-local non-standard concepts, `condition_concept_id` 600588 and 600589, as a U09.9 proxy
   (`pasc/cohort/antony.py`). Another site will use its own U09.9 concept.
-* **Cohort entry.** A U07.1 diagnosis (concept 37311061) or a positive SARS-CoV-2 PCR or antigen
-  result. The positive and negative `value_as_concept_id` sets were audited against the MSHS
+* **Cohort entry.** A U07.1 diagnosis (concept 37311061) or a positive SARS-CoV-2 nucleic-acid
+  (PCR) result. The five test concepts contain no antigen test. The positive and negative `value_as_concept_id` sets were audited against the MSHS
   extract (`pasc/features/signals.py`).
 
 ## Porting to another OMOP CDM site
@@ -462,8 +531,8 @@ Two site-specific definitions matter before porting:
    `pasc/db.py` if the CDM is not on HANA, and adapt the HANA SQL idioms.
 2. Replace the two MSHS-local label concepts (600588, 600589) in `pasc/cohort/antony.py` with
    your site's U09.9 concept.
-3. Check the concept catalogue in `docs/FEATURE_CODINGS_REFERENCE.md` against your vocabulary
-   release. Source-value `LIKE` patterns (smoking, alcohol, ICU care-site names, some assays)
+3. Run `make check-concepts`. It compares every concept of the feature code with your vocabulary
+   release and lists recorded diagnoses that the features may miss. Source-value `LIKE` patterns (smoking, alcohol, ICU care-site names, some assays)
    are Epic/MSHS conventions and will need local equivalents.
 4. Run the concept-availability audit that `run_main_analysis.py` prints in step 4 before
    modelling. It lists which analytes and indicators exist in your extract at all.
@@ -480,16 +549,20 @@ pasc-mechsig/
 ├── src/pasc/                     the package
 │   ├── config/
 │   │   ├── paths.py              repository-relative directories (PASC_COHORT_DIR, PASC_RESULTS_DIR)
-│   │   └── omop.py               CDM schema name (OMOP_CDM_SCHEMA)
+│   │   ├── omop.py               CDM schema name (OMOP_CDM_SCHEMA)
+│   │   ├── window.py             last day any feature may use (day 90)
+│   │   ├── expected_concepts.csv official name of every concept in the feature code
+│   │   └── retired_conditions.csv diagnoses that are no longer standard, with the concept they stand for
 │   ├── db.py                     connect(): database connection from .env, SSH tunnel, schema rewrite
 │   ├── cohort/
 │   │   ├── antony.py             COVID-positive base cohort, PASC label, acute window (§3.2, §3.3)
 │   │   └── combined.py           follow-up, death handling, fixed data cutoff (§3.2, Table 3.1)
 │   ├── features/
 │   │   ├── antony.py             families A–E of the Antony et al. replication (§3.4.1)
-│   │   ├── extended.py           extended covariates, engagement controls, feature-matrix orchestrator (§3.4.1)
+│   │   ├── extended.py           extended covariates, engagement control, feature-matrix orchestrator (§3.4.1)
 │   │   ├── indicators.py         the binary mechanism indicators of the three clusters (Tables A.1–A.3)
 │   │   ├── signals.py            concept resolution and the SQL that extracts an indicator
+│   │   ├── retired.py            diagnosis hierarchy that includes concepts the vocabulary has retired
 │   │   ├── enhanced.py           laboratory summaries, CBC indices, composites, leakage gate,
 │   │   │                         configuration builder (§3.4.2, §3.5, Table 3.2)
 │   │   └── omop2obo.py           OMOP2OBO mapping of acute symptoms to HPO terms
@@ -504,6 +577,8 @@ pasc-mechsig/
 │       └── nested.py             strictly nested incremental analysis
 ├── scripts/                      entry points, in the order they are run
 │   ├── build_cohort.py           (db)  cohort table
+│   ├── check_concepts.py         (db)  every concept of the feature code against the vocabulary
+│   ├── check_diagnosis_names.py  (db)  search by name for diagnoses the features miss (called by check_concepts.py)
 │   ├── run_main_analysis.py      (db)  every configuration × 6 windows × 100 repeats
 │   ├── paired_tests.py                 own-selection paired tests (thesis)
 │   ├── run_lgbm_check.py               LightGBM on the main configurations (thesis)
@@ -521,9 +596,11 @@ pasc-mechsig/
 │   ├── run_symptom_groups.py     (db)  symptom-group models
 │   ├── make_table1.py            (db)  cohort characteristics
 │   ├── make_consort.py                 flow diagram
-│   ├── make_fig2.py                    article Fig. 2
+│   ├── make_table_s1.py          (data) article Supplementary Table S1 and Table 1
+│   ├── make_fig2.py                    article Fig. 2, Supplementary Fig. S2 and Table S11
 │   ├── make_fig_s1.py                  article Supplementary Fig. S1
 │   ├── make_table_s2.py          (data) article Supplementary Table S2, from the patient-level matrices
+│   ├── make_feature_catalog.py         article Supplementary Tables S4–S8 and Supplementary Data 1–3, from the code
 │   └── make_table_s16.py               article Supplementary Table S16
 ├── notebooks/make_thesis_figures.ipynb   thesis figures and appendix tables, from result files only
 ├── hpc/                          LSF submit scripts for the per-window jobs
@@ -556,9 +633,10 @@ its Appendix A.6.
 
 ## Citation
 
-If you use this code, please cite the article (title above; TODO(paper): full citation and DOI).
-The release that produced the article's results is TODO(paper): tag and Zenodo DOI.
-`CITATION.cff` has the machine-readable citation.
+If you use this code, please cite the article (title above). The full citation and DOI are added on
+publication. The article names the commit that produced its results; the tag `paper1-nested-v1` marks an
+earlier state of the code. The DOI of an archived release is added here once there is one. Until the article
+is published, `CITATION.cff` gives the citation of the thesis.
 
 ## License
 

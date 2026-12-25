@@ -2,7 +2,7 @@
 # Steps marked (db) need the OMOP database (.env); the others run from the cache.
 PY ?= python
 
-.PHONY: help install test lint cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables nested nested-tables nested-subtypes nested-subtypes-tables calibration symptom-groups descriptives paper figures all clean
+.PHONY: help install test lint check-concepts cohort extract model tests-paired lgbm ablation ablation-lgbm decomposition period-split period-split-lgbm period-split-tables nested nested-tables nested-subtypes nested-subtypes-tables calibration symptom-groups descriptives paper figures all clean
 
 help:
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -18,6 +18,9 @@ lint:             ## ruff
 
 cohort:           ## (db) cohort table -> cohort_parquets/combined_strict_all_patients.parquet
 	$(PY) scripts/build_cohort.py
+
+check-concepts:   ## (db) every concept of the feature code against the CDM vocabulary; run it before an extraction
+	$(PY) scripts/check_concepts.py
 
 extract:          ## (db) per-window feature matrices, no modelling
 	PASC_REEXTRACT=1 PASC_EXTRACT_ONLY=1 $(PY) scripts/run_main_analysis.py
@@ -55,12 +58,12 @@ period-split-tables: ## period tables only: paired statistics, cohort per stratu
 
 nested:           ## strictly nested incremental analysis, every run on one machine (LSF: hpc/submit_nested.sh all)
 	$(PY) scripts/run_nested.py --configs mechsig_all,mechsig_all_no_td,mechsig_all_no_eng --arms A
-	$(PY) scripts/run_nested.py --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng --arms B
+	$(PY) scripts/run_nested.py --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng,mechsig_all_sym --arms B
 	$(PY) scripts/run_nested.py --stratum early --arms A,B
 	$(PY) scripts/run_nested.py --stratum late --arms A,B
 	$(PY) scripts/run_nested.py --arms C
 	$(PY) scripts/run_nested.py --estimator lgbm --configs mechsig_all,mechsig_all_no_td,mechsig_all_no_eng --arms A
-	$(PY) scripts/run_nested.py --estimator lgbm --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng --arms B
+	$(PY) scripts/run_nested.py --estimator lgbm --configs mechsig_all,mechsig_viral,mechsig_immuno,mechsig_endo,mechsig_all_no_td,mechsig_all_no_eng,mechsig_all_sym --arms B
 	$(PY) scripts/run_nested.py --estimator lgbm --stratum early --arms A,B
 	$(PY) scripts/run_nested.py --estimator lgbm --stratum late --arms A,B
 	$(PY) scripts/run_nested.py --estimator lgbm --arms C
@@ -88,14 +91,16 @@ symptom-groups:   ## (db for the first pass) secondary analysis S1
 	PASC_REEXTRACT=1 PASC_EXTRACT_ONLY=1 PASC_FEATURE_WINDOWS=0_90 $(PY) scripts/run_symptom_groups.py
 	PASC_REEXTRACT=0 PASC_FEATURE_WINDOWS=0_90 $(PY) scripts/run_symptom_groups.py
 
-descriptives:     ## Table 4.1, Table B.1 (db once, for race/ethnicity) and Figure 4.1
+descriptives:     ## cohort characteristics (db once, for race/ethnicity), Table S1 and the flow diagram
 	$(PY) scripts/make_table1.py
+	$(PY) scripts/make_table_s1.py
 	$(PY) scripts/make_consort.py
 
-paper:            ## article Fig. 2, Fig. S1, Tables S2 (needs cohort_parquets/) and S16 -> results/paper/
+paper:            ## article Figs. 2, S1 and S2, Tables S2 (needs cohort_parquets/), S4-S8, S11, S16, Data 1-3 -> results/paper/
 	$(PY) scripts/make_fig2.py
 	$(PY) scripts/make_fig_s1.py
 	$(PY) scripts/make_table_s2.py
+	$(PY) scripts/make_feature_catalog.py
 	$(PY) scripts/make_table_s16.py
 
 figures:          ## Figures 4.2-4.7, B.1 and appendix tables from the result files

@@ -105,7 +105,7 @@ from pasc.features.enhanced import build_enhanced_model_configs  # noqa: E402
 from pasc.modeling import pipeline as _pipeline  # noqa: E402
 from pasc.analysis.nested import (  # noqa: E402
     ARM_FILE, ARMS, NESTED_CONFIGS, NESTED_REFERENCE, SHAP_CONFIGS, SUBTYPE_CONFIGS, SUBTYPE_GROUPS,
-    check_against_rf_row, columns_record, mechanism_candidates, nested_row_columns, nested_rows, run_nested_split,
+    check_against_rf_row, check_candidate_pool, columns_record, mechanism_candidates, nested_row_columns, nested_rows, run_nested_split,
     subtype_blocklist_from_source,
 )
 from pasc.analysis.period import PERIOD_CUTOFF, STRATA, assign_period  # noqa: E402
@@ -243,15 +243,13 @@ def load_window(window, dates=None):
             for k in set(CONFIGS) | set(REFERENCES)}
     mech = {c: mechanism_candidates(cols[c], cols[NESTED_REFERENCE[c]]) for c in CONFIGS}
 
-    # The candidate pools must be the ones the main run fitted (n_features_initial of every configuration).
+    # The candidate pools must be the ones the main run fitted (n_features_initial of every configuration it fits).
     for k, v in cols.items():
-        path = os.path.join(MAIN_DIR, window, COHORT_MODE, f"iterations_{k}.csv")
-        if not os.path.exists(path):
-            die(f"missing main-run reference {path}")
-        n_init = int(pd.read_csv(path, usecols=["n_features_initial"])["n_features_initial"].iloc[0])
-        if n_init != len(v):
-            die(f"{window}/{k}: {len(v)} available columns but the main run recorded n_features_initial={n_init}; "
-                f"the parquet or the config builder has drifted")
+        try:
+            if not check_candidate_pool(k, len(v), os.path.join(MAIN_DIR, window, COHORT_MODE, f"iterations_{k}.csv")):
+                print(f"  {window}/{k}: not fitted in the main run, {len(v)} candidate columns not compared")
+        except ValueError as e:
+            die(f"{window}: {e}")
 
     # Window checks: label tokens in column names, temporal-divergence gate.
     tokens = sorted({f"w{a}_{b}" for c in schema for a, b in re.findall(r"w(\d+)_(\d+)", c)})

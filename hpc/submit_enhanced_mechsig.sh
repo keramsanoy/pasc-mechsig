@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/env.sh"
 [[ -f "$HERE/env.local.sh" ]] && source "$HERE/env.local.sh"
 
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 source ~/.bashrc
 conda activate "$CONDA_ENV"
 

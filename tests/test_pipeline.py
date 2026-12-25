@@ -1,8 +1,10 @@
-"""One repeat of the modelling pipeline on synthetic data (thesis Table 3.5)."""
+"""One repeat of the modelling pipeline on synthetic data."""
 import numpy as np
 import pytest
 
-from pasc.modeling.pipeline import balance_training_set, prevalence_filter, run_single_iteration
+from pasc.modeling.pipeline import (
+    balance_training_set, fit_median_imputer, prevalence_filter, run_single_iteration,
+)
 
 
 def test_balancing_keeps_every_case_and_matches_controls():
@@ -22,6 +24,30 @@ def test_prevalence_filter_drops_rare_binaries_but_keeps_forced_and_continuous()
     kept_idx, kept, n_dropped = prevalence_filter(X, ["rare", "rare_forced", "cont"],
                                                   min_prev=0.01, forced_features=["rare_forced"])
     assert kept == ["rare_forced", "cont"] and n_dropped == 1 and kept_idx == [1, 2]
+
+
+def test_empty_training_columns_are_dropped_and_imputation_keeps_every_column():
+    X = np.array([[1.0, np.nan, np.nan, 4.0], [3.0, np.nan, np.nan, np.nan], [np.nan, np.nan, 7.0, 6.0]])
+    kept_idx, kept, n_dropped = prevalence_filter(X, ["a", "empty_forced", "b", "c"], forced_features=["empty_forced"])
+    assert kept == ["a", "b", "c"] and kept_idx == [0, 2, 3] and n_dropped == 1
+    _, filled = fit_median_imputer(X[:, kept_idx])
+    assert filled[:, 0].tolist() == [1, 3, 2] and filled[:, 2].tolist() == [4, 5, 6]
+    _, filled = fit_median_imputer(X)                      # even an empty column keeps its place
+    assert filled.shape == X.shape and filled[0, 3] == 4 and not np.isnan(filled).any()
+
+
+def test_a_column_empty_in_the_training_sample_does_not_shift_the_names():
+    rng = np.random.default_rng(1)
+    n = 600
+    y = (rng.random(n) < 0.25).astype(int)
+    signal = y + rng.normal(scale=0.3, size=n)
+    signal[rng.random(n) < 0.2] = np.nan
+    X = np.column_stack([np.full(n, np.nan), rng.normal(size=n), signal, rng.normal(size=n)])
+    out = run_single_iteration(
+        X, y, ["empty", "noise_1", "signal", "noise_2"], iteration=0, model_type="RF", cohort_name="test",
+        random_state_base=42, boruta_max_iter=10, boruta_n_estimators=50, compute_shap=False,
+        forced_features=[], boruta_perc=97)
+    assert "signal" in out.selected_features and "empty" not in out.selected_features and out.auroc > 0.9
 
 
 @pytest.mark.slow

@@ -76,6 +76,7 @@ from pasc.features.extended import build_combined_feature_matrix
 from pasc.modeling.pipeline import run_full_pipeline, results_to_dataframe
 from pasc.features.signals import prepare_temp_cohort
 from pasc.cohort.combined import DATA_CUTOFF
+from pasc.config.window import FEATURE_MAX_DAY
 
 from pasc.features.indicators import (
     VIRAL_INDICATOR_LIST, IMMUNO_INDICATOR_LIST, ENDO_INDICATOR_LIST,
@@ -97,6 +98,7 @@ from pasc.features.enhanced import (
     ENH_IMMUNO_INDICATOR_LIST,
     ENH_ENDO_INDICATOR_LIST,
     ENH_EXPLORATORY_INDICATOR_LIST,
+    SYMPTOM_PROXY_INDICATOR_LIST,
 )
 
 print("All imports successful.")
@@ -282,7 +284,7 @@ if REEXTRACT_FEATURES:
     print(f"{'#'*80}")
 
     cohort_df = raw_cohort.copy()
-    cohort_df = compute_acute_window(cohort_df, acute_days=BASELINE_ACUTE_DAYS)
+    cohort_df = compute_acute_window(cohort_df, acute_days=BASELINE_ACUTE_DAYS, max_end_day=FEATURE_MAX_DAY)
     upload_antony_cohort_temp(cur, cohort_df)
 
     baseline_feature_df, baseline_feature_families = build_combined_feature_matrix(
@@ -312,6 +314,7 @@ if REEXTRACT_FEATURES:
                 "enh_immuno": ENH_IMMUNO_INDICATOR_LIST,
                 "enh_endo": ENH_ENDO_INDICATOR_LIST,
                 "enh_exploratory": ENH_EXPLORATORY_INDICATOR_LIST,
+                "symptom_proxies": SYMPTOM_PROXY_INDICATOR_LIST,
             },
         )
 
@@ -346,7 +349,8 @@ if REEXTRACT_FEATURES:
         # Re-extract baseline features using acute_days=we so that baseline configs
         # (baseline_antony, baseline_ext) also vary with the feature window.
         window_cohort = raw_cohort.copy()
-        window_cohort = compute_acute_window(window_cohort, acute_days=we, window_start=ws)
+        window_cohort = compute_acute_window(window_cohort, acute_days=we, window_start=ws,
+                                             max_end_day=FEATURE_MAX_DAY)
         upload_antony_cohort_temp(cur, window_cohort)
 
         window_baseline_df, window_baseline_families = build_combined_feature_matrix(
@@ -371,9 +375,10 @@ if REEXTRACT_FEATURES:
             enh_immuno_df = extract_binary_signals_for_window(cur, wdf, ENH_IMMUNO_INDICATOR_LIST, "enh_immuno", wl)
             enh_endo_df = extract_binary_signals_for_window(cur, wdf, ENH_ENDO_INDICATOR_LIST, "enh_endo", wl)
             enh_expl_df = extract_binary_signals_for_window(cur, wdf, ENH_EXPLORATORY_INDICATOR_LIST, "expl", wl)
+            sym_df = extract_binary_signals_for_window(cur, wdf, SYMPTOM_PROXY_INDICATOR_LIST, "sym", wl)
 
             combined = viral_df.copy()
-            for df in [immuno_df, endo_df, enh_viral_df, enh_immuno_df, enh_endo_df, enh_expl_df]:
+            for df in [immuno_df, endo_df, enh_viral_df, enh_immuno_df, enh_endo_df, enh_expl_df, sym_df]:
                 combined = combined.merge(df, on="person_id", how="outer")
 
             windowed_binary[wl] = combined
@@ -473,7 +478,7 @@ enhanced_indicators = {
 # -----------------------------------------------------------------------------
 # Each name is a feature-column list built by
 # pasc.features.enhanced.build_enhanced_model_configs(). The f_eng_* block
-# (six healthcare-engagement controls, pasc.features.extended.extract_engagement_features)
+# (visits in the year before the index date, pasc.features.extended.extract_engagement_features)
 # is forced into every configuration from baseline_ext onward.
 #
 # Composition (chk = included, dot = not):
@@ -484,8 +489,9 @@ enhanced_indicators = {
 #   baseline_ext               |  chk   | chk | chk |    dot
 #   mechsig_<cluster>          |  chk   | chk | chk |  one cluster
 #   mechsig_all                |  chk   | chk | chk |  all three + 5 non-cluster features
+#   mechsig_all_sym            |  as mechsig_all, plus the symptom proxies (sensitivity; nested analysis only)
 #   <name>_no_td               |  as <name>, minus the f_comp_td_* temporal-divergence composites
-#   <name>_no_eng              |  as <name>, minus the engagement controls
+#   <name>_no_eng              |  as <name>, minus the engagement control
 #
 # The seven primary configurations answer H1-H4 (thesis Table 3.2); the _no_td
 # and _no_eng pairs are the leakage and ascertainment refits of thesis 3.9.
@@ -532,6 +538,7 @@ for (ws, we) in FEATURE_WINDOWS:
             cohort_df=cohort_df,
             post_acute_days=30,
             max_window_end_day=we,
+            min_window_start_day=ws,
         )
 
         feature_df, feature_families = assemble_enhanced_feature_matrix(

@@ -454,7 +454,7 @@ def classify_inpatient_outpatient(cur, base_df):
 # Step 5: Compute acute phase window
 # ============================================================================
 
-def compute_acute_window(df, acute_days=21, window_start=0):
+def compute_acute_window(df, acute_days=21, window_start=0, max_end_day=None):
     """
     Compute the acute phase window per patient.
 
@@ -467,6 +467,9 @@ def compute_acute_window(df, acute_days=21, window_start=0):
         window_start: Day offset (relative to index) for the window start
             (default: 0). Use >0 for onset-shifted feature windows, e.g.
             window_start=30, acute_days=60 -> days 30..60 post index.
+        max_end_day: Latest window end, in days after the index date.  The feature
+            extraction passes FEATURE_MAX_DAY so that a long hospital stay does not
+            carry records after day 90 into the features (default: no limit).
 
     Returns:
         DataFrame with added columns: acute_start, acute_end
@@ -486,6 +489,10 @@ def compute_acute_window(df, acute_days=21, window_start=0):
             if pd.notna(r["discharge_date"]) else r["covid_index_date"] + pd.Timedelta(days=acute_days),
             axis=1,
         )
+
+    if max_end_day is not None:
+        latest = df["covid_index_date"] + pd.Timedelta(days=max_end_day)
+        df["acute_end"] = df["acute_end"].where(df["acute_end"] <= latest, latest)
 
     acute_lengths = (df["acute_end"] - df["acute_start"]).dt.days
     print(f"  Acute window length — median: {acute_lengths.median():.0f}d, "

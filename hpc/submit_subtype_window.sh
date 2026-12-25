@@ -27,7 +27,7 @@ source "$HERE/env.sh"
 
 W="${1:-0_90}"
 S="${2:-}"
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 if [[ -n "$S" ]]; then
     JOB="subtype_${W}_${S}"
@@ -39,8 +39,8 @@ fi
 
 bsub -P "$LSF_ALLOCATION" \
      -J "$JOB" \
-     -o "$REPO_DIR/logs/${JOB}_%J.out" \
-     -e "$REPO_DIR/logs/${JOB}_%J.err" \
+     -o "$LOG_DIR/${JOB}_%J.out" \
+     -e "$LOG_DIR/${JOB}_%J.err" \
      -W 24:00 -M 64000 -n 16 -q "$LSF_QUEUE" \
      -R "span[hosts=1]" -R "rusage[mem=64000]" \
      "source ~/.bashrc; conda activate $CONDA_ENV; \

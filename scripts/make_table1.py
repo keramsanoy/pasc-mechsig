@@ -172,10 +172,6 @@ def build_spec() -> list[dict]:
         {"label": "Cancer (active/recent)", "kind": "bin", "col": "f_comor_cancer"},
         {"label": "Pre-index encounters, 1 y", "kind": "cont",
          "col": "f_eng_n_encounters_pre_index_1y"},
-        # PCP and insurance rows dropped: f_eng_has_pcp_pre_index is unreliable
-        # (provider.specialty_concept_id is ~99.8% NULL and the upstream PCP
-        # concept IDs are wrong), and f_eng_insurance_* are all-zero because
-        # payer_plan_period was empty in the MSHS extract (thesis 3.4.1), so only the encounter count is populated.
         {"label": "PASC positive (600588/600589, d90-540)", "kind": "bin", "col": LABEL_COL},
     ]
 

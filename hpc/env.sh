@@ -9,3 +9,4 @@ export LSF_ALLOCATION="${LSF_ALLOCATION:-<your-lsf-project>}"   # bsub -P
 export LSF_QUEUE="${LSF_QUEUE:-<your-queue>}"                    # bsub -q
 export CONDA_ENV="${CONDA_ENV:-pasc}"                            # conda environment with requirements.txt installed
 export REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+export LOG_DIR="${LOG_DIR:-$REPO_DIR/logs}"                      # job logs; the LightGBM logs can reach several hundred MB

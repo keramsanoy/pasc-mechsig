@@ -14,10 +14,23 @@ adds new SQL for the relaxed-mode extension.
 import pandas as pd
 import os
 
-# Fixed ascertainment horizon for this data pull. Used as the default data
-# cutoff everywhere instead of an auto-derived latest-observation date, so the
+# Fixed ascertainment horizon of the cohort and all outcome labels. Used as the default
+# data cutoff everywhere instead of an auto-derived latest-observation date, so the
 # censoring / future-index filter is reproducible across rebuilds and re-loads.
 DATA_CUTOFF = pd.Timestamp("2026-05-28")
+
+
+def label_window(index_dates, start_day, end_day, data_cutoff=DATA_CUTOFF):
+    """First and last day (inclusive) on which a diagnosis counts for an outcome label.
+
+    The window runs from start_day to end_day after the index date and never beyond
+    data_cutoff: the database keeps growing, so without this limit the labels would depend
+    on the day of the extraction.
+    """
+    index_dates = pd.to_datetime(index_dates)
+    start = index_dates + pd.Timedelta(days=start_day)
+    end = (index_dates + pd.Timedelta(days=end_day)).clip(upper=pd.Timestamp(data_cutoff))
+    return start, end
 
 from pasc.cohort.antony import (
     CDM_SCHEMA,
@@ -381,7 +394,7 @@ def build_combined_cohorts(
 
     # Determine the ascertainment horizon (data cutoff) once, up front, so it
     # is shared by the death/follow-up censoring and the future-index clip.
-    # Defaults to the fixed DATA_CUTOFF (28 May 2026 data pull) for
+    # Defaults to the fixed DATA_CUTOFF (28 May 2026) for
     # reproducibility rather than an auto-derived latest-observation date.
     if data_cutoff is None:
         data_cutoff = DATA_CUTOFF

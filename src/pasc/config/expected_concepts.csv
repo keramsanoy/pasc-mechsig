@@ -1,0 +1,255 @@
+concept_id,vocabulary_id,concept_name
+8507,Gender,MALE
+8532,Gender,FEMALE
+26727,SNOMED,Hematemesis
+28974,SNOMED,Candidiasis of the esophagus
+29735,SNOMED,Candidiasis of mouth
+31967,SNOMED,Nausea
+77074,SNOMED,Pain of joint
+77670,SNOMED,Chest pain
+80182,SNOMED,Dermatomyositis
+80800,SNOMED,Polymyositis
+80809,SNOMED,Rheumatoid arthritis
+134057,SNOMED,Disorder of cardiovascular system
+134442,SNOMED,Systemic sclerosis
+192606,SNOMED,Paraplegia
+194696,SNOMED,Dysmenorrhea
+196431,SNOMED,Hypersensitivity angiitis
+196523,SNOMED,Diarrhea
+197320,SNOMED,Acute kidney injury
+197494,SNOMED,Viral hepatitis C
+200219,SNOMED,Abdominal pain
+201313,SNOMED,Hypertensive renal disease
+201820,SNOMED,Diabetes mellitus
+254443,SNOMED,SjÃ¶gren's syndrome
+254761,SNOMED,Cough
+255348,SNOMED,Polymyalgia rheumatica
+255573,SNOMED,Chronic obstructive pulmonary disease
+255841,SNOMED,Chronic bronchitis
+255848,SNOMED,Pneumonia
+256449,SNOMED,Bronchiectasis
+257628,SNOMED,Systemic lupus erythematosus
+259153,SNOMED,Pain in throat
+260041,SNOMED,Candidiasis of lung
+260139,SNOMED,Acute bronchitis
+261326,SNOMED,Viral pneumonia
+312327,SNOMED,Acute myocardial infarction
+312437,SNOMED,Dyspnea
+313217,SNOMED,Atrial fibrillation
+313223,SNOMED,Granulomatosis with polyangiitis
+314381,SNOMED,Acute febrile mucocutaneous lymph node syndrome
+314383,SNOMED,Myocarditis
+314665,SNOMED,Atrial flutter
+314963,SNOMED,Giant cell arteritis
+315078,SNOMED,Palpitations
+316139,SNOMED,Heart failure
+316866,SNOMED,Hypertensive disorder
+317009,SNOMED,Asthma
+317576,SNOMED,Coronary arteriosclerosis
+321052,SNOMED,Peripheral vascular disease
+374022,SNOMED,Hemiplegia
+374914,SNOMED,Tetraplegia
+376713,SNOMED,Cerebral hemorrhage
+378253,SNOMED,Headache
+381591,SNOMED,Cerebrovascular disease
+433134,SNOMED,Histoplasmosis
+433736,SNOMED,Obesity
+434281,SNOMED,Aspergillosis
+434621,SNOMED,Autoimmune disease
+436642,SNOMED,Behcet's syndrome
+436962,SNOMED,Insomnia
+437222,SNOMED,Respiratory syncytial virus infection
+437663,SNOMED,Fever
+438350,SNOMED,Pneumocystosis
+439727,SNOMED,Human immunodeficiency virus infection
+440032,SNOMED,Cytomegalovirus infection
+440035,SNOMED,Cryptococcosis
+440383,SNOMED,Depressive disorder
+440417,SNOMED,Pulmonary embolism
+440638,SNOMED,Lyme disease
+440653,SNOMED,Toxoplasmosis
+441408,SNOMED,Vomiting
+442077,SNOMED,Anxiety disorder
+442604,SNOMED,Hypertensive heart disease
+442752,SNOMED,Muscle pain
+442774,SNOMED,Intermittent claudication
+442793,SNOMED,Complication due to diabetes mellitus
+443392,SNOMED,Malignant neoplastic disease
+443432,SNOMED,Impaired cognition
+443454,SNOMED,Cerebral infarction
+444044,SNOMED,Acute tubular necrosis
+444070,SNOMED,Tachycardia
+586526,LOINC,SARS-CoV-2 (COVID-19) RNA [Presence] in Nasopharynx by NAA with probe detection
+600588,SNOMED,Post-acute COVID-19
+600589,SNOMED,Chronic post-COVID-19 syndrome
+606328,SNOMED,Microscopic polyangiitis
+702530,RxNorm,nirmatrelvir
+702536,RxNorm,molnupiravir
+702664,CVX,"SARS-COV-2 (COVID-19) Non-US Vaccine, UNSPECIFIED"
+702666,CVX,SARS-COV-2 COVID-19 Inactivated Virus Non-US Vaccine Product (COVAXIN)
+702672,CVX,"SARS-COV-2 COVID-19 Inactivated Virus Non-US Vaccine Product (BIBP, Sinopharm)"
+702676,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 3 mcg/0.2mL dose, tris-sucrose formulation"
+702677,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 30 mcg/0.3mL dose, tris-sucrose formulation"
+702678,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 10 mcg/0.2mL dose, tris-sucrose formulation"
+702679,CVX,"SARS-COV-2 (COVID-19) vaccine, subunit, recombinant spike protein-nanoparticle+Matrix-M1 Adjuvant, preservative free, 0.5mL dose"
+702866,CVX,"SARS-COV-2 (COVID-19) vaccine, vector non-replicating, recombinant spike protein-Ad26, preservative free, 0.5 mL"
+706163,LOINC,SARS-CoV-2 (COVID-19) RNA [Presence] in Respiratory specimen by NAA with probe detection
+706169,LOINC,SARS-CoV-2 (COVID-19) RNA panel - Specimen by NAA with probe detection
+706170,LOINC,SARS-CoV-2 (COVID-19) RNA [Presence] in Specimen by NAA with probe detection
+706177,LOINC,SARS-CoV-2 (COVID-19) IgG Ab [Units/volume] in Serum or Plasma by Immunoassay
+706367,LOINC,Intensive care unit
+723474,LOINC,SARS-CoV-2 (COVID-19) IgG Ab [Presence] in Serum or Plasma by Immunoassay
+723476,LOINC,SARS-CoV-2 (COVID-19) RNA [Presence] in Nasopharynx by NAA with non-probe detection
+724904,CVX,"SARS-COV-2 (COVID-19) vaccine, UNSPECIFIED"
+724905,CVX,"SARS-COV-2 (COVID-19) vaccine, vector non-replicating, recombinant spike protein-ChAdOx1, preservative free, 0.5 mL"
+724906,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 100 mcg/0.5mL dose or 50 mcg/0.25mL dose"
+724907,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 30 mcg/0.3mL dose"
+761009,SNOMED,Smoking assessment
+761083,SNOMED,Acute injury of kidney
+762498,SNOMED,Light tobacco smoker
+762499,SNOMED,Heavy tobacco smoker
+903963,RxNorm,triamcinolone
+905420,CVX,"SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 50 mcg/0.5 mL dose"
+920458,RxNorm,betamethasone
+975125,RxNorm,hydrocortisone
+1259883,LOINC,ICU admission ID
+1261264,LOINC,Neg
+1506270,RxNorm,methylprednisolone
+1507705,RxNorm,cortisone
+1518254,RxNorm,dexamethasone
+1550557,RxNorm,prednisolone
+1551099,RxNorm,prednisone
+1748921,RxNorm,ritonavir
+1761324,LOINC,Herpes virus 6 DNA [Log #/volume] (viral load) in Blood by NAA with probe detection
+1761344,LOINC,Epstein Barr virus DNA [Log #/volume] (viral load) in Blood by NAA with probe detection
+1761893,LOINC,Epstein Barr virus DNA [Log #/volume] (viral load) in Serum or Plasma by NAA with probe detection
+1988202,LOINC,SARS-CoV-2 (COVID-19) S protein IgG Ab [Presence] in Serum or Plasma by Immunoassay
+1988397,LOINC,SARS-CoV-2 (COVID-19) N protein IgG Ab [Presence] in Serum or Plasma by Immunoassay
+2106469,CPT4,"Intubation, endotracheal, emergency procedure"
+3000453,LOINC,Epstein Barr virus DNA [#/volume] (viral load) in Specimen by NAA with probe detection
+3004249,LOINC,Systolic blood pressure
+3004921,LOINC,Ventilation mode Ventilator
+3006627,LOINC,Epstein Barr virus early IgG Ab [Units/volume] in Serum
+3007844,LOINC,Epstein Barr virus capsid IgM Ab [Units/volume] in Serum by Immunoassay
+3010297,LOINC,aPTT W excess hexagonal phase phospholipid in Platelet poor plasma by Coagulation assay
+3011390,LOINC,Epstein Barr virus early diffuse Ab [Presence] in Serum by Immunofluorescence
+3011927,LOINC,Cytomegalovirus DNA [Presence] in Cerebral spinal fluid by NAA with probe detection
+3012888,LOINC,Diastolic blood pressure
+3013502,LOINC,Oxygen saturation in Blood
+3014258,LOINC,Epstein Barr virus DNA [Presence] in Specimen by NAA with probe detection
+3017470,LOINC,Epstein Barr virus DNA [Presence] in Tissue by Probe
+3019174,LOINC,dRVVT (LA screen)
+3020229,LOINC,Cytomegalovirus DNA [Presence] in Specimen by NAA with probe detection
+3022420,LOINC,Complement C4a [Mass/volume] in Plasma
+3029493,LOINC,Herpes virus 6 DNA [Presence] in Blood by NAA with probe detection
+3029892,LOINC,Epstein Barr virus early diffuse IgG Ab [Units/volume] in Serum
+3031625,LOINC,Herpes virus 6 DNA [#/volume] (viral load) in Blood by NAA with probe detection
+3032493,LOINC,dRVVT/dRVVT W excess phospholipid (screen to confirm ratio)
+3032629,LOINC,Epstein Barr virus DNA [#/volume] (viral load) in Cerebral spinal fluid by NAA with probe detection
+3034621,LOINC,Interleukin 12 [Mass/volume] in Serum or Plasma
+3034807,LOINC,Phospholipid IgM Ab [Units/volume] in Serum
+3036319,LOINC,Cytomegalovirus DNA [Presence] in Blood by Probe with signal amplification
+3037329,LOINC,Epstein Barr virus DNA [#/volume] (viral load) in Blood by NAA with probe detection
+3038553,LOINC,Body mass index (BMI) [Ratio]
+3043849,LOINC,Epstein Barr virus DNA [Units/volume] (viral load) in Serum or Plasma by NAA with probe detection
+3047693,LOINC,Herpes virus 6 DNA panel - Specimen by NAA with probe detection
+3049314,LOINC,Herpes virus 6 DNA [Log #/volume] (viral load) in Specimen by NAA with probe detection
+3049401,LOINC,Herpes virus 6 DNA [Identifier] in Serum or Plasma by NAA with probe detection
+3050079,LOINC,Epstein Barr virus DNA [#/volume] (viral load) in Serum or Plasma by NAA with probe detection
+3050637,LOINC,Epstein Barr virus DNA [Log #/volume] (viral load) in Specimen by NAA with probe detection
+3052811,LOINC,Herpes virus 6 DNA [Identifier] in Specimen by NAA with probe detection
+3656234,SNOMED,Depressive episode
+3661408,SNOMED,Pneumonia caused by SARS-CoV-2
+3965815,LOINC,Herpes virus 6 DNA [Units/volume] (viral load) in Blood by NAA with probe detection
+4005823,SNOMED,Tobacco user
+4007807,SNOMED,Tryptase measurement
+4027663,SNOMED,Peptic ulcer
+4052032,SNOMED,Stopped smoking
+4052536,SNOMED,Extracorporeal membrane oxygenation
+4062492,SNOMED,Tobacco usage screening
+4065756,SNOMED,Hemiparesis
+4080680,SNOMED,Influenza caused by Influenza B virus
+4101602,SNOMED,Immunoglobulin A vasculitis
+4103295,SNOMED,Ventricular tachycardia
+4119786,SNOMED,Interstitial lung disease
+4133004,SNOMED,Deep venous thrombosis
+4138837,SNOMED,Pericarditis
+4144272,SNOMED,Never smoked tobacco
+4147326,SNOMED,Sore throat
+4148615,SNOMED,Neutrophil count
+4150054,SNOMED,Interleukin-6
+4174299,SNOMED,Perinatal intracranial hemorrhage
+4175297,SNOMED,Lower respiratory tract infection
+4181583,SNOMED,Upper respiratory infection
+4182210,SNOMED,Dementia
+4184633,SNOMED,Passive smoker
+4185711,SNOMED,Loss of sense of smell
+4185932,SNOMED,Ischemic heart disease
+4186213,SNOMED,Jaw claudication
+4195085,SNOMED,Nasal congestion
+4197819,SNOMED,Fibrosis of lung
+4208414,SNOMED,C-reactive protein measurement
+4212540,SNOMED,Chronic liver disease
+4215968,SNOMED,Obese
+4216487,SNOMED,Tumor necrosis factor alpha
+4223659,SNOMED,Fatigue
+4223938,SNOMED,Dizziness
+4225604,SNOMED,Tumor necrosis factor assay
+4230167,SNOMED,Artificial ventilation
+4254663,SNOMED,Lymphocyte count
+4272240,SNOMED,Malaise
+4276172,SNOMED,Nasal discharge
+4281232,SNOMED,Type B viral hepatitis
+4289517,SNOMED,Loss of taste
+4290976,SNOMED,Temporal arteritis
+4310250,SNOMED,Ex-smoker
+4310996,SNOMED,Ischemic stroke
+4316222,SNOMED,Venous intermittent claudication
+4329847,SNOMED,Myocardial infarction
+4331364,SNOMED,Candidemia
+4332015,SNOMED,IL-6 assay
+21493358,LOINC,Herpes virus 6 DNA [Presence] in Cerebral spinal fluid by NAA with non-probe detection
+35624339,SNOMED,Neutrophil antibody
+36715206,SNOMED,Presumptive positive
+37016963,SNOMED,Assessment of alcohol use
+37172169,SNOMED,CMV (cytomegalovirus) DNA arbitrary concentration by nucleic acid amplification
+37204556,SNOMED,Lifetime non-drinker of alcohol
+37208689,SNOMED,Lymphocyte count in blood
+37309626,SNOMED,Myocardial infarction due to demand ischemia
+37311061,SNOMED,COVID-19
+37395605,SNOMED,Occasional tobacco smoker
+37499271,RxNorm,remdesivir
+40277917,SNOMED,Intellectual disability
+40298649,SNOMED,Current non-drinker
+40479606,SNOMED,Septic pulmonary embolism
+40479642,SNOMED,Pneumonia caused by Severe acute respiratory syndrome coronavirus
+40481064,SNOMED,Acute renal cortical necrosis
+40483537,SNOMED,Influenza caused by Influenza A virus
+40759273,LOINC,Beta 2 glycoprotein 1 Ab IgA and IgG and IgM panel - Serum
+42529420,LOINC,Cytokines panel - Serum or Plasma
+42535714,SNOMED,Antineutrophil cytoplasmic antibody positive vasculitis
+42709996,SNOMED,Smokes tobacco daily
+42872427,SNOMED,Cerebral hemorrhage due to trauma
+43055120,LOINC,Cytomegalovirus DNA [Units/volume] (viral load) in Serum or Plasma by NAA with probe detection
+43055121,LOINC,Cytomegalovirus DNA [log units/volume] (viral load) in Serum or Plasma by NAA with probe detection
+44782781,SNOMED,Hemiplegia and/or hemiparesis following stroke
+44784217,SNOMED,Cardiac arrhythmia
+45765920,SNOMED,Never used tobacco
+45766930,SNOMED,Admits alcohol use
+45769824,SNOMED,Viral hepatitis E
+45772705,SNOMED,Denies alcohol use
+45877319,LOINC,Cardiac arrhythmia
+45877985,LOINC,Detected
+45877990,LOINC,Inconclusive
+45878583,LOINC,Negative
+45880296,LOINC,Not detected
+45881802,LOINC,Reactive
+45884084,LOINC,Positive
+45884087,LOINC,Equivocal
+45884091,LOINC,Indeterminate
+45884092,LOINC,Nonreactive
+45884199,LOINC,Test not performed
+46235360,LOINC,Tumor necrosis factor receptor superfamily member 1A [Mass/volume] in Serum or Plasma
+46237613,LOINC,Invalid
+46271022,SNOMED,Chronic kidney disease
+46271045,SNOMED,Neurocognitive disorder

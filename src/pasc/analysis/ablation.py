@@ -56,12 +56,15 @@ ABLATION_REFERENCE = {
     "mechsig_immuno": "baseline_ext",
     "mechsig_endo": "baseline_ext",
     "mechsig_all": "baseline_ext",
+    "mechsig_all_sym": "baseline_ext",          # combined set plus the symptom proxies (sensitivity)
     "mechsig_all_no_td": "baseline_ext_no_td",
     "mechsig_viral_no_eng": "baseline_ext_no_eng",
     "mechsig_immuno_no_eng": "baseline_ext_no_eng",
     "mechsig_endo_no_eng": "baseline_ext_no_eng",
     "mechsig_all_no_eng": "baseline_ext_no_eng",
 }
+# the main run fits these; mechsig_all_sym exists in the nested analysis only
+JOINT_SELECTION_CONFIGS = tuple(c for c in ABLATION_REFERENCE if c != "mechsig_all_sym")
 
 
 def check_reference_nesting(configs: dict, mech_config: str, reference: Optional[str] = None) -> list:
@@ -326,7 +329,7 @@ def ablation_long_to_paired_input(ablation: pd.DataFrame) -> pd.DataFrame:
     return out[["config", "feature_window", "iteration", "auroc", "auprc"]]
 
 
-def ablation_groups(configs: Sequence[str] = tuple(ABLATION_REFERENCE)) -> dict:
+def ablation_groups(configs: Sequence[str] = JOINT_SELECTION_CONFIGS) -> dict:
     """BH groups mirroring pasc.analysis.paired.GROUPS: one group per mechanism configuration."""
     return {f"ablation_{c}": [(arm_label(c, "full"), arm_label(c, "base"))] for c in configs}
 
@@ -550,12 +553,12 @@ LGBM_SET_VARIANTS = {"mechsig_viral": "viral", "mechsig_immuno": "immuno", "mech
 def default_ablation_configs(estimator: str) -> list:
     """Configurations scripts/run_mechanism_ablation.py fits when none are named.
 
-    RF: every key of ABLATION_REFERENCE. LightGBM: the combined set's variants and their
+    RF: every mechanism configuration with a joint selection. LightGBM: the combined set's variants and their
     own-selection baselines.
     """
     if estimator == "lgbm":
         return list(LGBM_VARIANTS) + list(LGBM_BASELINES)
-    return list(ABLATION_REFERENCE)
+    return list(JOINT_SELECTION_CONFIGS)
 
 
 def check_patients_against(pair: PairResult, ref_row) -> dict:

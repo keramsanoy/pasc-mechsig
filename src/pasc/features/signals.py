@@ -26,6 +26,8 @@ from enum import Enum
 from typing import Optional, Sequence, Literal
 import pandas as pd
 
+from pasc.features.retired import TABLE as RETIRED_TABLE, condition_ancestor
+
 # =============================================================================
 # TYPE DEFINITIONS
 # =============================================================================
@@ -187,6 +189,20 @@ class IndicatorSpec:
     # Source-value fallback patterns (LIKE patterns for *_source_value columns)
     source_value_patterns: tuple[str, ...] = ()    # e.g., ("%platelet%", "%plt%")
 
+    # Exclusions: a record that meets one of them never counts, however it was found
+    exclude_ancestor_ids: tuple[int, ...] = ()       # the concept and all its descendants
+    exclude_concept_ids: tuple[int, ...] = ()        # single concepts
+    exclude_source_patterns: tuple[str, ...] = ()    # LIKE patterns on *_source_value
+    exclude_name_patterns: tuple[str, ...] = ()      # LIKE patterns on concept_name (name-pattern kinds only)
+
+    # Count only patients with no matching record before the COVID-19 index date
+    none_before_index: bool = False
+
+    # MEAS_ELEV_EPISODES_GAP: a result is elevated above this fixed limit (range_high is not used).
+    # Results in a unit outside `allowed_units` (lower case, no spaces; "" = no unit) are ignored.
+    elevated_above: Optional[float] = None
+    allowed_units: tuple[str, ...] = ()
+
     # Special cases
     constant_zero: bool = False                    # Not feasible, always zero
 
@@ -280,28 +296,68 @@ def _build_source_value_filter(spec: IndicatorSpec, alias: str = "t") -> str:
     return f"OR ({likes})"
 
 
+def _like_any(expr: str, patterns: Sequence[str], fn: str = "LOWER") -> str:
+    """(LOWER(expr) LIKE 'a' OR LOWER(expr) LIKE 'b')"""
+    case = str.lower if fn == "LOWER" else str.upper
+    return "(" + " OR ".join(f"{fn}({expr}) LIKE '{case(p)}'" for p in patterns) + ")"
+
+
+def _hierarchy(cur, table: str) -> str:
+    """Table or subquery with the concept hierarchy; for diagnoses it includes the retired concepts."""
+    return condition_ancestor(cur) if table.endswith("condition_occurrence") else "CDMPHI.concept_ancestor"
+
+
+def _build_exclusion_filter(cur, spec: IndicatorSpec, alias: str = "t") -> str:
+    """AND-clauses that remove the records named in the exclude_* fields. Empty string if there are none."""
+    concept = f"COALESCE({alias}.{_concept_column_for_table(spec.table)}, 0)" if (
+        spec.exclude_ancestor_ids or spec.exclude_concept_ids) else ""
+    out = []
+    if spec.exclude_ancestor_ids:
+        out.append(f"AND {concept} NOT IN (SELECT ca.descendant_concept_id FROM {_hierarchy(cur, spec.table)} ca "
+                   f"WHERE ca.ancestor_concept_id IN ({_ints_to_sql_in(spec.exclude_ancestor_ids)}))")
+    if spec.exclude_concept_ids:
+        out.append(f"AND {concept} NOT IN ({_ints_to_sql_in(spec.exclude_concept_ids)})")
+    if spec.exclude_source_patterns:
+        col = f"COALESCE({alias}.{_source_value_column_for_table(spec.table)}, '')"
+        out.append(f"AND NOT {_like_any(col, spec.exclude_source_patterns)}")
+    return " ".join(out)
+
+
+def _none_before_index_filter(spec: IndicatorSpec, match_sql: str) -> str:
+    """AND NOT EXISTS (a matching record before the index date). `match_sql` holds the conditions on alias p."""
+    if not spec.none_before_index:
+        return ""
+    return f"""AND NOT EXISTS (
+            SELECT 1 FROM {spec.table} p
+            WHERE p.person_id = c.person_id
+              AND p.{_date_column_for_table(spec.table)} < c.covid_index_date
+              {match_sql}
+        )"""
+
+
 # =============================================================================
 # CONCEPT RESOLUTION
 # =============================================================================
 
-_CONCEPT_ID_CACHE: dict[ConceptSpec, tuple[int, ...]] = {}
+_CONCEPT_ID_CACHE: dict[tuple[ConceptSpec, bool], tuple[int, ...]] = {}
 
 
-def resolve_concept_ids(cur, spec: ConceptSpec) -> tuple[int, ...]:
+def resolve_concept_ids(cur, spec: ConceptSpec, table: str = "") -> tuple[int, ...]:
     """
     Resolve ConceptSpec to tuple of concept_ids with caching.
 
     Supports:
     - DIRECT_IDS: Return as-is
     - LOINC_CODES: Resolve via CDMPHI.concept
-    - DESCENDANTS: Resolve via CDMPHI.concept_ancestor
+    - DESCENDANTS: Resolve via CDMPHI.concept_ancestor; with a diagnosis `table` also the retired concepts
     - MIXED: Combine DIRECT_IDS + LOINC_CODES
     - NAME_PATTERN: Match concept_name with LIKE (returns matching concept_ids)
     """
     spec.validate()
 
     # Check cache
-    cached = _CONCEPT_ID_CACHE.get(spec)
+    key = (spec, table.endswith("condition_occurrence"))
+    cached = _CONCEPT_ID_CACHE.get(key)
     if cached is not None:
         return cached
 
@@ -325,7 +381,7 @@ def resolve_concept_ids(cur, spec: ConceptSpec) -> tuple[int, ...]:
     elif spec.kind == ConceptSourceKind.DESCENDANTS:
         sql = f"""
         SELECT DISTINCT ca.descendant_concept_id AS concept_id
-        FROM CDMPHI.concept_ancestor ca
+        FROM {_hierarchy(cur, table)} ca
         WHERE ca.ancestor_concept_id IN ({_ints_to_sql_in(spec.ancestor_ids)})
         """
         df = run_query(cur, sql)
@@ -372,7 +428,7 @@ def resolve_concept_ids(cur, spec: ConceptSpec) -> tuple[int, ...]:
         raise ValueError(f"Unsupported ConceptSourceKind: {spec.kind}")
 
     # Cache result (including empty tuples to avoid repeated DB hits)
-    _CONCEPT_ID_CACHE[spec] = result
+    _CONCEPT_ID_CACHE[key] = result
     return result
 
 
@@ -423,15 +479,16 @@ def prepare_temp_cohort(cur, cohort_df: pd.DataFrame, temp_name: str = "#cohort_
     """
     Create and populate HANA local temporary table with cohort.
 
-    Table schema: (person_id, postcovid_window_start, postcovid_window_end)
+    Table schema: (person_id, covid_index_date, postcovid_window_start, postcovid_window_end)
 
     Safe to rerun - drops temp table if it exists.
     """
-    required = {"person_id", "postcovid_window_start", "postcovid_window_end"}
+    required = {"person_id", "covid_index_date", "postcovid_window_start", "postcovid_window_end"}
     if not required.issubset(cohort_df.columns):
         raise ValueError(f"cohort_df must contain columns: {sorted(required)}")
 
-    tmp = cohort_df[["person_id", "postcovid_window_start", "postcovid_window_end"]].copy()
+    tmp = cohort_df[["person_id", "covid_index_date", "postcovid_window_start", "postcovid_window_end"]].copy()
+    tmp["covid_index_date"] = pd.to_datetime(tmp["covid_index_date"]).dt.date
     tmp["person_id"] = tmp["person_id"].astype("int64")
     tmp["postcovid_window_start"] = pd.to_datetime(tmp["postcovid_window_start"]).dt.date
     tmp["postcovid_window_end"] = pd.to_datetime(tmp["postcovid_window_end"]).dt.date
@@ -447,6 +504,7 @@ def prepare_temp_cohort(cur, cohort_df: pd.DataFrame, temp_name: str = "#cohort_
     cur.execute(f"""
         CREATE LOCAL TEMPORARY TABLE {temp_name} (
             person_id BIGINT,
+            covid_index_date DATE,
             postcovid_window_start DATE,
             postcovid_window_end DATE
         )
@@ -454,11 +512,11 @@ def prepare_temp_cohort(cur, cohort_df: pd.DataFrame, temp_name: str = "#cohort_
 
     # Bulk insert
     insert_sql = f"""
-        INSERT INTO {temp_name} (person_id, postcovid_window_start, postcovid_window_end)
-        VALUES (?, ?, ?)
+        INSERT INTO {temp_name} (person_id, covid_index_date, postcovid_window_start, postcovid_window_end)
+        VALUES (?, ?, ?, ?)
     """
     data = [
-        (int(r.person_id), r.postcovid_window_start, r.postcovid_window_end)
+        (int(r.person_id), r.covid_index_date, r.postcovid_window_start, r.postcovid_window_end)
         for r in tmp.itertuples(index=False)
     ]
     cur.executemany(insert_sql, data)
@@ -564,7 +622,7 @@ def compile_indicator_sql(cur, indicator_enum, feature_name: str) -> Optional[st
 # =============================================================================
 
 def _build_concept_filter(cur, spec: IndicatorSpec, alias: str = "t") -> str:
-    """Build concept ID filter clause, with optional source_value fallback."""
+    """Concept ID filter with the optional source_value fallback, followed by the exclusions of the spec."""
     concept_col = _concept_column_for_table(spec.table) if spec.concepts_any_of else None
     sv_filter = _build_source_value_filter(spec, alias)
 
@@ -575,19 +633,19 @@ def _build_concept_filter(cur, spec: IndicatorSpec, alias: str = "t") -> str:
     all_ids = []
     if spec.concepts_any_of:
         for cs in spec.concepts_any_of:
-            all_ids.extend(resolve_concept_ids(cur, cs))
+            all_ids.extend(resolve_concept_ids(cur, cs, spec.table))
 
     if all_ids and sv_filter:
         # Concept IDs OR source_value patterns
-        return f"AND ({alias}.{concept_col} IN ({_ints_to_sql_in(all_ids)}) {sv_filter})"
+        include = f"AND ({alias}.{concept_col} IN ({_ints_to_sql_in(all_ids)}) {sv_filter})"
     elif all_ids:
-        return f"AND {alias}.{concept_col} IN ({_ints_to_sql_in(all_ids)})"
+        include = f"AND {alias}.{concept_col} IN ({_ints_to_sql_in(all_ids)})"
     elif sv_filter:
         # Only source_value patterns (strip leading OR)
-        sv_clause = sv_filter[3:]  # remove leading "OR "
-        return f"AND ({sv_clause})"
+        include = f"AND ({sv_filter[3:]})"
     else:
         return "AND 1=0"
+    return f"{include} {_build_exclusion_filter(cur, spec, alias)}".rstrip()
 
 
 def _compile_meas_any_recorded(cur, spec, feature_name, date_col, date_filter):
@@ -727,31 +785,28 @@ def _compile_meas_repeat_at_least_n(cur, spec, feature_name, date_col, date_filt
 def _compile_meas_elev_episodes_gap(cur, spec, feature_name, date_col, date_filter):
     if spec.episode_gap_days is None or spec.min_episodes is None:
         raise ValueError("MEAS_ELEV_EPISODES_GAP requires episode_gap_days and min_episodes")
+    if spec.elevated_above is None:
+        raise ValueError("MEAS_ELEV_EPISODES_GAP requires elevated_above")
 
     concept_filter = _build_concept_filter(cur, spec, alias="m")
     gap_days = int(spec.episode_gap_days)
     min_episodes = int(spec.min_episodes)
+    unit_filter = ""
+    if spec.allowed_units:
+        unit_filter = ("AND LOWER(REPLACE(COALESCE(m.unit_source_value, ''), ' ', '')) "
+                       f"IN ({_strings_to_sql_in(spec.allowed_units)})")
 
     return f"""
-    WITH elev AS (
+    WITH elev_only AS (
         SELECT
             m.person_id,
-            m.{date_col},
-            CASE
-                WHEN (m.value_as_number IS NOT NULL AND m.range_high IS NOT NULL AND m.value_as_number > m.range_high) THEN 1
-                WHEN (m.value_as_number IS NOT NULL AND m.range_high IS NULL) THEN 1
-                ELSE 0
-            END AS is_elev
+            m.{date_col}
         FROM CDMPHI.measurement m
         JOIN #cohort_temp c ON c.person_id = m.person_id
         WHERE m.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
             {concept_filter}
-            AND m.value_as_number IS NOT NULL
-    ),
-    elev_only AS (
-        SELECT person_id, {date_col}
-        FROM elev
-        WHERE is_elev = 1
+            {unit_filter}
+            AND m.value_as_number > {float(spec.elevated_above)}
     ),
     lagged AS (
         SELECT
@@ -812,6 +867,11 @@ def _compile_meas_persistent_positivity(cur, spec, feature_name, date_col, date_
       is preserved -- text-detected negatives still break runs. Negatives
       are matched first so "not detected" is never misclassified as
       "detected".
+
+    Several results on one day:
+      They are ordered by their time of day. Where the time does not settle
+      the order (equal, or missing for one of the day's results; midnight
+      means no time was recorded), the negative counts first.
     """
     if not spec.concepts_any_of:
         raise ValueError("MEAS_PERSISTENT_POSITIVITY requires concepts_any_of (PCR/antigen concept IDs)")
@@ -912,6 +972,7 @@ def _compile_meas_persistent_positivity(cur, spec, feature_name, date_col, date_
         SELECT
             m.person_id,
             m.{date_col} AS test_date,
+            NULLIF(TO_VARCHAR(m.measurement_datetime, 'HH24:MI:SS'), '00:00:00') AS test_time,
             CASE
                 WHEN m.value_as_concept_id IN ({neg_value_in}) THEN 0
                 WHEN m.value_as_concept_id IN ({pos_value_in}) THEN 1
@@ -928,13 +989,21 @@ def _compile_meas_persistent_positivity(cur, spec, feature_name, date_col, date_
                 OR (m.value_as_concept_id IS NULL AND ({pos_text} OR {neg_text}))
             )
     ),
+    timed AS (
+        SELECT
+            person_id, test_date, is_positive, days_from_start,
+            CASE WHEN COUNT(test_time) OVER (PARTITION BY person_id, test_date)
+                      = COUNT(*) OVER (PARTITION BY person_id, test_date)
+                 THEN test_time END AS test_time
+        FROM tests
+    ),
     ordered AS (
         SELECT
             person_id, test_date, is_positive, days_from_start,
             SUM(CASE WHEN is_positive = 0 THEN 1 ELSE 0 END)
-                OVER (PARTITION BY person_id ORDER BY test_date
+                OVER (PARTITION BY person_id ORDER BY test_date, test_time, is_positive
                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS neg_count_so_far
-        FROM tests
+        FROM timed
     ),
     positive_runs AS (
         SELECT
@@ -1010,6 +1079,8 @@ def _compile_meas_or_obs_any(cur, spec, feature_name, date_col, date_filter):
 
 def _compile_cond_any_recorded(cur, spec, feature_name, date_col, date_filter):
     concept_filter = _build_concept_filter(cur, spec, alias="co")
+    new_only = _none_before_index_filter(
+        spec, _build_concept_filter(cur, spec, alias="p") if spec.none_before_index else "")
     return f"""
     SELECT DISTINCT
         co.person_id,
@@ -1018,6 +1089,7 @@ def _compile_cond_any_recorded(cur, spec, feature_name, date_col, date_filter):
     JOIN #cohort_temp c ON c.person_id = co.person_id
     WHERE co.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
         {concept_filter}
+        {new_only}
     """
 
 
@@ -1066,14 +1138,20 @@ def _compile_cond_name_pattern(cur, spec, feature_name, date_col, date_filter):
 
     like_clauses = [f"UPPER(c.concept_name) LIKE '{p.upper()}'" for p in spec.concept_name_patterns]
     like_clause = " OR ".join(like_clauses)
+    name_excl = ""
+    if spec.exclude_name_patterns:
+        name_excl = f"AND NOT {_like_any('c.concept_name', spec.exclude_name_patterns, 'UPPER')}"
 
+    condition_ancestor(cur)      # creates the table of retired concepts
     return f"""
     WITH concepts AS (
         SELECT c.concept_id
         FROM CDMPHI.concept c
         WHERE c.domain_id = 'Condition'
-            AND c.standard_concept = 'S'
+            AND (c.standard_concept = 'S'
+                 OR c.concept_id IN (SELECT descendant_concept_id FROM {RETIRED_TABLE}))
             AND ({like_clause})
+            {name_excl}
     )
     SELECT DISTINCT
         co.person_id,
@@ -1082,6 +1160,7 @@ def _compile_cond_name_pattern(cur, spec, feature_name, date_col, date_filter):
     JOIN #cohort_temp c ON c.person_id = co.person_id
     WHERE co.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
         AND co.condition_concept_id IN (SELECT concept_id FROM concepts)
+        {_build_exclusion_filter(cur, spec, "co")}
     """
 
 
@@ -1104,6 +1183,9 @@ def _compile_proc_name_pattern(cur, spec, feature_name, date_col, date_filter):
 
     like_clauses = [f"UPPER(c.concept_name) LIKE '{p.upper()}'" for p in spec.concept_name_patterns]
     like_clause = " OR ".join(like_clauses)
+    name_excl = ""
+    if spec.exclude_name_patterns:
+        name_excl = f"AND NOT {_like_any('c.concept_name', spec.exclude_name_patterns, 'UPPER')}"
 
     return f"""
     WITH concepts AS (
@@ -1112,6 +1194,7 @@ def _compile_proc_name_pattern(cur, spec, feature_name, date_col, date_filter):
         WHERE c.domain_id = 'Procedure'
             AND c.standard_concept = 'S'
             AND ({like_clause})
+            {name_excl}
     )
     SELECT DISTINCT
         po.person_id,
@@ -1120,6 +1203,7 @@ def _compile_proc_name_pattern(cur, spec, feature_name, date_col, date_filter):
     JOIN #cohort_temp c ON c.person_id = po.person_id
     WHERE po.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
         AND po.procedure_concept_id IN (SELECT concept_id FROM concepts)
+        {_build_exclusion_filter(cur, spec, "po")}
     """
 
 
@@ -1136,141 +1220,58 @@ def _compile_drug_any_recorded(cur, spec, feature_name, date_col, date_filter):
     """
 
 
-def _compile_drug_ingredient_desc(cur, spec, feature_name, date_col, date_filter):
+def _build_drug_filter(cur, spec: IndicatorSpec, alias: str) -> str:
+    """Drugs with one of the RxNorm ingredients (or a source_value pattern), followed by the exclusions of the spec."""
     if not spec.rxnorm_ingredient_names:
-        raise ValueError("DRUG_INGREDIENT_DESC requires rxnorm_ingredient_names")
+        raise ValueError(f"{spec.kind.value} requires rxnorm_ingredient_names")
+    ingredients = f"""{alias}.drug_concept_id IN (
+                SELECT ca.descendant_concept_id
+                FROM CDMPHI.concept_ancestor ca
+                JOIN CDMPHI.concept i ON i.concept_id = ca.ancestor_concept_id
+                WHERE i.vocabulary_id = 'RxNorm'
+                  AND i.domain_id = 'Drug'
+                  AND i.standard_concept = 'S'
+                  AND i.concept_class_id = 'Ingredient'
+                  AND UPPER(i.concept_name) IN ({_strings_to_sql_in([n.upper() for n in spec.rxnorm_ingredient_names])}))"""
+    return f"AND ({ingredients} {_build_source_value_filter(spec, alias)}) {_build_exclusion_filter(cur, spec, alias)}".rstrip()
 
-    ingr_in = _strings_to_sql_in([n.upper() for n in spec.rxnorm_ingredient_names])
 
-    # Build optional source_value fallback
-    sv_union = ""
-    if spec.source_value_patterns:
-        sv_col = _source_value_column_for_table(spec.table)
-        likes = " OR ".join(
-            f"LOWER(de2.{sv_col}) LIKE '{pat.lower()}'" for pat in spec.source_value_patterns
-        )
-        sv_union = f"""
-    UNION
-    SELECT DISTINCT
-        de2.person_id,
-        1 AS {feature_name}
-    FROM CDMPHI.drug_exposure de2
-    JOIN #cohort_temp c ON c.person_id = de2.person_id
-    WHERE de2.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-        AND ({likes})
-    """
-
+def _compile_drug_ingredient_desc(cur, spec, feature_name, date_col, date_filter):
+    new_only = _none_before_index_filter(spec, _build_drug_filter(cur, spec, "p") if spec.none_before_index else "")
     return f"""
-    WITH ingredients AS (
-        SELECT c.concept_id
-        FROM CDMPHI.concept c
-        WHERE c.vocabulary_id = 'RxNorm'
-            AND c.domain_id = 'Drug'
-            AND c.standard_concept = 'S'
-            AND c.concept_class_id = 'Ingredient'
-            AND UPPER(c.concept_name) IN ({ingr_in})
-    ),
-    drug_descendants AS (
-        SELECT DISTINCT ca.descendant_concept_id AS drug_concept_id
-        FROM CDMPHI.concept_ancestor ca
-        WHERE ca.ancestor_concept_id IN (SELECT concept_id FROM ingredients)
-    )
     SELECT DISTINCT
         de.person_id,
         1 AS {feature_name}
     FROM CDMPHI.drug_exposure de
     JOIN #cohort_temp c ON c.person_id = de.person_id
     WHERE de.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-        AND de.drug_concept_id IN (SELECT drug_concept_id FROM drug_descendants)
-    {sv_union}
+        {_build_drug_filter(cur, spec, "de")}
+        {new_only}
     """
 
 
 def _compile_drug_repeat_at_least_n(cur, spec, feature_name, date_col, date_filter):
     if spec.min_count_per_person is None:
         raise ValueError("DRUG_REPEAT_AT_LEAST_N requires min_count_per_person")
-
-    if not spec.rxnorm_ingredient_names:
-        raise ValueError("DRUG_REPEAT_AT_LEAST_N requires rxnorm_ingredient_names")
-
-    ingr_in = _strings_to_sql_in([n.upper() for n in spec.rxnorm_ingredient_names])
-    min_count = int(spec.min_count_per_person)
-
-    # Build optional source_value fallback for the drug_matches CTE
-    sv_clause = ""
-    if spec.source_value_patterns:
-        sv_col = _source_value_column_for_table(spec.table)
-        likes = " OR ".join(
-            f"LOWER(de2.{sv_col}) LIKE '{pat.lower()}'" for pat in spec.source_value_patterns
-        )
-        sv_clause = f"""
-    UNION ALL
-    SELECT de2.person_id, de2.{date_col} AS drug_date
-    FROM CDMPHI.drug_exposure de2
-    JOIN #cohort_temp c ON c.person_id = de2.person_id
-    WHERE de2.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-        AND ({likes})
-    """
-
     return f"""
-    WITH ingredients AS (
-        SELECT c.concept_id
-        FROM CDMPHI.concept c
-        WHERE c.vocabulary_id = 'RxNorm'
-            AND c.domain_id = 'Drug'
-            AND c.standard_concept = 'S'
-            AND c.concept_class_id = 'Ingredient'
-            AND UPPER(c.concept_name) IN ({ingr_in})
-    ),
-    drug_descendants AS (
-        SELECT DISTINCT ca.descendant_concept_id AS drug_concept_id
-        FROM CDMPHI.concept_ancestor ca
-        WHERE ca.ancestor_concept_id IN (SELECT concept_id FROM ingredients)
-    ),
-    drug_matches AS (
-        SELECT de.person_id, de.{date_col} AS drug_date
-        FROM CDMPHI.drug_exposure de
-        JOIN #cohort_temp c ON c.person_id = de.person_id
-        WHERE de.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-            AND de.drug_concept_id IN (SELECT drug_concept_id FROM drug_descendants)
-        {sv_clause}
-    )
     SELECT
-        dm.person_id,
+        de.person_id,
         1 AS {feature_name}
-    FROM drug_matches dm
-    GROUP BY dm.person_id
-    HAVING COUNT(*) >= {min_count}
+    FROM CDMPHI.drug_exposure de
+    JOIN #cohort_temp c ON c.person_id = de.person_id
+    WHERE de.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
+        {_build_drug_filter(cur, spec, "de")}
+    GROUP BY de.person_id
+    HAVING COUNT(*) >= {int(spec.min_count_per_person)}
     """
 
 
 def _compile_drug_episodes_gap(cur, spec, feature_name, date_col, date_filter):
     if spec.episode_gap_days is None or spec.min_episodes is None:
         raise ValueError("DRUG_EPISODES_GAP requires episode_gap_days and min_episodes")
-
-    if not spec.rxnorm_ingredient_names:
-        raise ValueError("DRUG_EPISODES_GAP requires rxnorm_ingredient_names")
-
-    ingr_in = _strings_to_sql_in([n.upper() for n in spec.rxnorm_ingredient_names])
     gap_days = int(spec.episode_gap_days)
-    min_episodes = int(spec.min_episodes)
-
     return f"""
-    WITH ingredients AS (
-        SELECT c.concept_id
-        FROM CDMPHI.concept c
-        WHERE c.vocabulary_id = 'RxNorm'
-            AND c.domain_id = 'Drug'
-            AND c.standard_concept = 'S'
-            AND c.concept_class_id = 'Ingredient'
-            AND UPPER(c.concept_name) IN ({ingr_in})
-    ),
-    drug_descendants AS (
-        SELECT DISTINCT ca.descendant_concept_id AS drug_concept_id
-        FROM CDMPHI.concept_ancestor ca
-        WHERE ca.ancestor_concept_id IN (SELECT concept_id FROM ingredients)
-    ),
-    lagged AS (
+    WITH lagged AS (
         SELECT
             de.person_id,
             de.{date_col},
@@ -1278,7 +1279,7 @@ def _compile_drug_episodes_gap(cur, spec, feature_name, date_col, date_filter):
         FROM CDMPHI.drug_exposure de
         JOIN #cohort_temp c ON c.person_id = de.person_id
         WHERE de.{date_col} BETWEEN c.postcovid_window_start AND c.postcovid_window_end
-            AND de.drug_concept_id IN (SELECT drug_concept_id FROM drug_descendants)
+            {_build_drug_filter(cur, spec, "de")}
     ),
     episodes AS (
         SELECT
@@ -1296,7 +1297,7 @@ def _compile_drug_episodes_gap(cur, spec, feature_name, date_col, date_filter):
         e.person_id,
         1 AS {feature_name}
     FROM episodes e
-    WHERE e.n_episodes >= {min_episodes}
+    WHERE e.n_episodes >= {int(spec.min_episodes)}
     """
 
 
@@ -1369,23 +1370,14 @@ def build_signals(cur, full_cohort: pd.DataFrame, indicators: Sequence, mechanis
 
         print(f"  Extracting: {ind.name}")
 
-        try:
-            sql = compile_indicator_sql(cur, ind, feat_col)
-
-            if sql:
-                df_hits = run_query(cur, sql)
-                df_hits.columns = [c.lower() for c in df_hits.columns]
-
-                if not df_hits.empty:
-                    signals = signals.merge(df_hits[["person_id", feat_col]], on="person_id", how="left")
-                else:
-                    signals[feat_col] = 0
-            else:
-                signals[feat_col] = 0
-
-        except Exception as e:
-            print(f"    Error on {ind.name}: {e}")
+        # An error must stop the extraction: a failed query is not "no patient has this feature".
+        sql = compile_indicator_sql(cur, ind, feat_col)
+        df_hits = run_query(cur, sql) if sql else pd.DataFrame()
+        df_hits.columns = [c.lower() for c in df_hits.columns]
+        if df_hits.empty:
             signals[feat_col] = 0
+        else:
+            signals = signals.merge(df_hits[["person_id", feat_col]], on="person_id", how="left")
 
     # Fill NaNs and cast to int
     feat_cols = [c for c in signals.columns if c.startswith("f_ind_")]

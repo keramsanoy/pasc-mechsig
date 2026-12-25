@@ -30,7 +30,9 @@ Documented deviations from Antony et al.:
 import pandas as pd
 import numpy as np
 
+from pasc.config.window import FEATURE_MAX_DAY
 from pasc.config.omop import CDM_SCHEMA  # OMOP schema name; set OMOP_CDM_SCHEMA to override
+from pasc.features.retired import condition_ancestor
 
 
 def _fetch_df(cur, sql, description=""):
@@ -52,67 +54,114 @@ def _fetch_df(cur, sql, description=""):
 #
 # Antony alignment notes:
 #   - Diabetes split into uncomplicated (201820 minus complicated descendants)
-#     and complicated (443767) — Antony's top-30 SHAP features report both.
+#     and complicated (442793) — Antony's top-30 SHAP features report both.
 #   - CAD (4185932, Ischemic heart disease) added as standalone — Antony top-30
-#     at ~4.90%, distinct from broad cardiovascular (134057) and MI (4329847).
-#     Concept audit (2026-05-01): swapped from 321318 (Angina pectoris, single
-#     descendant; +4,343 cohort patients gained) to 4185932 which is the true
-#     CAD ancestor and properly subsumes angina, MI, and chronic IHD codes.
-# Concept audit (2026-05-01): rheumatic value-set canonical IDs.
-# Single ancestor 257628 captured only ~30% of true rheumatic patients;
-# expanded to a curated multi-ancestor set covering RA, SLE, scleroderma,
-# Sjogren, polymyositis, dermatomyositis, plus a curated 8-id vasculitis
-# subset (avoids the over-broad 81893 ancestor whose 449 descendants are
-# dominated by phlebitis/varicose vein conditions).
+#     features, distinct from broad cardiovascular (134057) and MI (4329847).
+#     It includes angina, MI and chronic ischemic heart disease.
+# Rheumatic diseases: systemic autoimmune diseases and the systemic vasculitides. The broad vasculitis ancestor
+# 81893 is not used, because most of its descendants are phlebitis and varicose veins.
 RHEUMATIC_ANCESTOR_IDS = (
-    80809,    # RA
-    257628,   # Rheumatic disease (broad)
-    134442,   # Dermatomyositis
-    80182,    # SLE
-    80800,    # Systemic sclerosis / scleroderma
-    254443,   # Sjogren syndrome
-    255348,   # Polymyositis
-    313219,   # GPA (Wegener)
-    4101602,  # IgA vasculitis (HSP)
-    436642,   # Behcet disease
-    314963,   # Giant cell arteritis
-    4290976,  # Temporal arteritis
-    314381,   # Kawasaki disease
-    42535714, # ANCA-positive vasculitis
-    196431,   # Hypersensitivity vasculitis
+    80809,     # Rheumatoid arthritis
+    257628,    # Systemic lupus erythematosus
+    134442,    # Systemic sclerosis
+    80182,     # Dermatomyositis
+    80800,     # Polymyositis
+    254443,    # Sjogren's syndrome
+    255348,    # Polymyalgia rheumatica
+    313223,    # Granulomatosis with polyangiitis
+    606328,    # Microscopic polyangiitis
+    4101602,   # Immunoglobulin A vasculitis
+    436642,    # Behcet's syndrome
+    314963,    # Giant cell arteritis
+    4290976,   # Temporal arteritis
+    314381,    # Acute febrile mucocutaneous lymph node syndrome (Kawasaki disease)
+    42535714,  # Antineutrophil cytoplasmic antibody positive vasculitis
+    196431,    # Hypersensitivity angiitis
 )
 
+# Chronic obstructive lung disease, asthma, bronchiectasis, interstitial lung disease,
+# pulmonary fibrosis and chronic bronchitis.  The broad ancestor 4063381 (Chronic disease of respiratory system)
+# is not used: it contains chronic rhinitis and sinusitis but not asthma.
+CHRONIC_PULMONARY_ANCESTOR_IDS = (
+    255573,    # Chronic obstructive lung disease
+    317009,    # Asthma
+    256449,    # Bronchiectasis
+    4119786,   # Interstitial lung disease
+    4197819,   # Fibrosis of lung
+    255841,    # Chronic bronchitis
+)
+
+# Several features need more than one ancestor, because the vocabulary does not place a common form of the
+# condition below the obvious one (coronary atherosclerosis is not below ischemic heart disease, for example).
 COMORBIDITY_ANCESTORS = {
     # Charlson
     "f_comor_mi":              4329847,   # Myocardial infarction
     "f_comor_chf":             316139,    # Heart failure
-    "f_comor_pvd":             321052,    # Peripheral vascular disease
-    "f_comor_cerebrovascular": 381591,    # Cerebrovascular disease
+    "f_comor_pvd": (
+        321052,    # Peripheral vascular disease
+        442774,    # Intermittent claudication
+    ),
+    "f_comor_cerebrovascular": (
+        381591,    # Cerebrovascular disease
+        443454,    # Cerebral infarction
+        376713,    # Cerebral hemorrhage
+    ),
     "f_comor_dementia":        4182210,   # Dementia
-    "f_comor_chronic_pulm":    4063381,   # Chronic lower respiratory disease
-    "f_comor_rheumatic":       RHEUMATIC_ANCESTOR_IDS,  # was: 257628 (RA only) — missed ~70% of cohort rheumatic patients
-    "f_comor_peptic_ulcer":    4247120,   # Peptic ulcer disease
+    "f_comor_chronic_pulm":    CHRONIC_PULMONARY_ANCESTOR_IDS,
+    "f_comor_rheumatic":       RHEUMATIC_ANCESTOR_IDS,
+    "f_comor_peptic_ulcer":    4027663,   # Peptic ulcer
     "f_comor_liver_mild":      4212540,   # Chronic liver disease
-    "f_comor_diabetes_complicated": 443767, # Diabetes mellitus with complication (Charlson complicated)
-    "f_comor_hemiplegia":      374022,    # Hemiplegia/paraplegia (updated)
-    "f_comor_renal":           198124,    # Chronic kidney disease
+    "f_comor_diabetes_complicated": 442793, # Complication due to diabetes mellitus
+    "f_comor_hemiplegia": (
+        374022,    # Hemiplegia
+        192606,    # Paraplegia
+        4065756,   # Hemiparesis
+        44782781,  # Hemiplegia and/or hemiparesis following stroke
+        374914,    # Tetraplegia
+    ),
+    "f_comor_renal":           46271022,  # Chronic kidney disease
     "f_comor_cancer":          443392,    # Malignant neoplasm
     "f_comor_hiv":             439727,    # HIV/AIDS
     # CDC severe-COVID risk
     "f_comor_cardiovascular":  134057,    # Disorder of cardiovascular system
-    "f_comor_cad":             4185932,   # Ischemic heart disease (was: 321318 Angina pectoris — concept-audit swap, +4,343 patients)
-    "f_comor_obesity":         433736,    # Obesity
-    "f_comor_depression":      440383,    # Depressive disorder
+    "f_comor_cad": (
+        4185932,   # Ischemic heart disease
+        317576,    # Coronary arteriosclerosis
+    ),
+    "f_comor_obesity": (
+        433736,    # Obesity
+        4215968,   # Obese (body mass index 30 or more, obese class I to III)
+    ),
+    "f_comor_depression": (
+        440383,    # Depressive disorder
+        3656234,   # Depressive episode
+    ),
     "f_comor_anxiety":         442077,    # Anxiety disorder
     "f_comor_autoimmune":      434621,    # Autoimmune disease
-    "f_comor_hypertension":    316866,    # Hypertensive disorder
+    "f_comor_hypertension": (
+        316866,    # Hypertensive disorder
+        442604,    # Hypertensive heart disease
+        201313,    # Hypertensive renal disease
+    ),
+}
+
+# Diagnoses below an ancestor above that are not the comorbidity.
+COMORBIDITY_EXCLUDED = {
+    "f_comor_pvd": (
+        4186213,   # Jaw claudication
+        4316222,   # Venous intermittent claudication
+    ),
+    "f_comor_cerebrovascular": (
+        42872427,  # Cerebral hemorrhage due to trauma
+        4174299,   # Perinatal intracranial hemorrhage
+    ),
 }
 
 # Diabetes uncomplicated uses the broad DM ancestor (201820) but excludes
-# descendants of the complicated-diabetes ancestor (443767).  Handled with
+# descendants of the complicated-diabetes ancestor (442793).  Handled with
 # special SQL logic in extract_comorbidities() rather than a simple CASE.
 DIABETES_UNCOMPLICATED_ANCESTOR = 201820   # Diabetes mellitus (broad)
-DIABETES_COMPLICATED_ANCESTOR   = 443767   # Diabetes mellitus with complication
+DIABETES_COMPLICATED_ANCESTOR   = 442793   # Complication due to diabetes mellitus
 
 
 def extract_comorbidities(cur):
@@ -120,11 +169,11 @@ def extract_comorbidities(cur):
     Extract pre-COVID comorbidity features.
 
     Window: on or before covid_index_date.
-    Uses concept_ancestor hierarchy for broad matching.
+    Uses the concept hierarchy, extended by retired diagnosis concepts (pasc.features.retired).
 
     Special handling for diabetes: ``f_comor_diabetes_uncomplicated`` uses
     the broad DM ancestor (201820) but *excludes* any condition that is
-    also a descendant of the complicated-diabetes ancestor (443767).
+    also a descendant of the complicated-diabetes ancestor (442793).
 
     Returns:
         DataFrame with person_id + binary comorbidity columns.
@@ -134,31 +183,23 @@ def extract_comorbidities(cur):
     # Build CASE expressions for each comorbidity in the standard dict.
     # Values may be a single int (single ancestor) or a tuple of ints
     # (multi-ancestor union, e.g. f_comor_rheumatic post-audit).
+    hierarchy = condition_ancestor(cur)
+    definitions = {col: (ids if isinstance(ids, (tuple, list)) else (ids,), COMORBIDITY_EXCLUDED.get(col, ()))
+                   for col, ids in COMORBIDITY_ANCESTORS.items()}
+    # Diabetes-uncomplicated: ancestor 201820 BUT condition NOT a descendant of 442793
+    definitions["f_comor_diabetes_uncomplicated"] = ((DIABETES_UNCOMPLICATED_ANCESTOR,),
+                                                     (DIABETES_COMPLICATED_ANCESTOR,))
+    ids_csv = lambda ids: ", ".join(str(x) for x in ids)
     case_exprs = []
-    for col_name, ancestor_id in COMORBIDITY_ANCESTORS.items():
-        if isinstance(ancestor_id, (tuple, list)):
-            ids_csv = ", ".join(str(x) for x in ancestor_id)
-            case_exprs.append(
-                f"MAX(CASE WHEN ca.ancestor_concept_id IN ({ids_csv}) THEN 1 ELSE 0 END) AS {col_name}"
-            )
-        else:
-            case_exprs.append(
-                f"MAX(CASE WHEN ca.ancestor_concept_id = {ancestor_id} THEN 1 ELSE 0 END) AS {col_name}"
-            )
-
-    # Diabetes-uncomplicated: ancestor 201820 BUT condition NOT a descendant of 443767
-    case_exprs.append(
-        f"MAX(CASE WHEN ca.ancestor_concept_id = {DIABETES_UNCOMPLICATED_ANCESTOR} "
-        f"AND bc.condition_concept_id NOT IN "
-        f"(SELECT descendant_concept_id FROM {CDM_SCHEMA}.concept_ancestor "
-        f"WHERE ancestor_concept_id = {DIABETES_COMPLICATED_ANCESTOR}) "
-        f"THEN 1 ELSE 0 END) AS f_comor_diabetes_uncomplicated"
-    )
+    for col_name, (included, excluded) in definitions.items():
+        without = (f" AND bc.condition_concept_id NOT IN (SELECT descendant_concept_id FROM {hierarchy} x "
+                   f"WHERE ancestor_concept_id IN ({ids_csv(excluded)}))") if excluded else ""
+        case_exprs.append(f"MAX(CASE WHEN ca.ancestor_concept_id IN ({ids_csv(included)}){without} "
+                          f"THEN 1 ELSE 0 END) AS {col_name}")
 
     case_sql = ",\n        ".join(case_exprs)
 
-    # We need the original condition_concept_id for the diabetes-uncomplicated
-    # exclusion, so carry it through from baseline_conditions.
+    # We need the original condition_concept_id for the exclusions, so carry it through from baseline_conditions.
     sql = f"""
     WITH cohort AS (
         SELECT person_id, covid_index_date
@@ -179,7 +220,7 @@ def extract_comorbidities(cur):
             bc.condition_concept_id,
             ca.ancestor_concept_id
         FROM baseline_conditions bc
-        JOIN {CDM_SCHEMA}.concept_ancestor ca
+        JOIN {hierarchy} ca
           ON ca.descendant_concept_id = bc.condition_concept_id
     )
     SELECT
@@ -289,7 +330,7 @@ def extract_acute_symptoms(cur, strict_antony=False):
             ac.person_id,
             ca.ancestor_concept_id
         FROM acute_conditions ac
-        JOIN {CDM_SCHEMA}.concept_ancestor ca
+        JOIN {condition_ancestor(cur)} ca
           ON ca.descendant_concept_id = ac.condition_concept_id
     )
     SELECT
@@ -306,13 +347,62 @@ def extract_acute_symptoms(cur, strict_antony=False):
     return df
 
 
+# Symptoms whose OMOP2OBO mapping does not fit the symptom: dyspnea contains asthma,
+# exacerbations of chronic obstructive pulmonary disease and the common cold; the terms for
+# nausea, vomiting, ageusia, malaise and sore throat miss the common diagnosis concepts.
+# For these the descendants of SNOMED ancestors are used instead: (included, excluded).
+SYMPTOM_SNOMED_OVERRIDES = {
+    "f_sym_hpo_dyspnea":     ((312437,), ()),          # Dyspnea
+    "f_sym_hpo_nausea":      ((31967,), ()),           # Nausea (includes nausea and vomiting)
+    "f_sym_hpo_vomiting":    ((441408,), (26727,)),    # Vomiting, without hematemesis
+    "f_sym_hpo_ageusia":     ((4289517,), ()),         # Loss of taste
+    "f_sym_hpo_malaise":     ((4272240,), ()),         # Malaise
+    "f_sym_hpo_sore_throat": ((259153, 4147326), ()),  # Pain in throat, sore throat symptom
+}
+# Concepts removed from a mapping by name: intermittent claudication is not muscle pain of
+# the acute infection but arterial disease.
+SYMPTOM_EXCLUDED_NAMES = {"f_sym_hpo_myalgia": ("claudication",)}
+
+
+def _symptom_concepts(cur, concept_to_hpo, target_terms):
+    """Concept IDs of each symptom column: OMOP2OBO mapping with the corrections above."""
+    concepts = {col: {cid for cid, terms in concept_to_hpo.items() if hpo in terms}
+                for col, hpo in target_terms.items()}
+    ids = lambda xs: ", ".join(str(int(x)) for x in sorted(xs))
+
+    for col, (included, excluded) in SYMPTOM_SNOMED_OVERRIDES.items():
+        if col not in concepts:
+            continue
+        rows = _fetch_df(cur, f"""
+            SELECT ancestor_concept_id, descendant_concept_id
+            FROM {condition_ancestor(cur)} ca
+            WHERE ancestor_concept_id IN ({ids(included + excluded)})
+        """)
+        below = lambda xs: set(rows.loc[rows["ancestor_concept_id"].isin(xs), "descendant_concept_id"].astype(int))
+        concepts[col] = below(included) - below(excluded)
+        if not concepts[col]:
+            raise ValueError(f"No concept found for {col} below {included}")
+
+    for col, words in SYMPTOM_EXCLUDED_NAMES.items():
+        if not concepts.get(col):
+            continue
+        like = " OR ".join(f"LOWER(concept_name) LIKE '%{w}%'" for w in words)
+        rows = _fetch_df(cur, f"""
+            SELECT concept_id FROM {CDM_SCHEMA}.concept
+            WHERE concept_id IN ({ids(concepts[col])}) AND ({like})
+        """)
+        concepts[col] -= set(rows["concept_id"].astype(int))
+    return concepts
+
+
 def extract_acute_symptoms_hpo(cur, concept_to_hpo, strict_antony=False):
     """
     Extract acute-phase symptom features using HPO via OMOP2OBO mappings.
 
     Instead of joining concept_ancestor in SQL, this pulls raw
     condition_concept_id values and maps them to HPO terms in Python
-    using the pre-built OMOP2OBO lookup.
+    using the pre-built OMOP2OBO lookup, corrected for the symptoms in
+    SYMPTOM_SNOMED_OVERRIDES and SYMPTOM_EXCLUDED_NAMES.
 
     Args:
         cur: Database cursor.
@@ -338,9 +428,7 @@ def extract_acute_symptoms_hpo(cur, concept_to_hpo, strict_antony=False):
         print(f"  Using all {len(target_terms)} HPO symptom terms "
               f"(14 core + {len(HPO_EXTRA_SYMPTOM_TERMS)} extra)")
 
-    # Build inverse: HPO term → feature column name
-    hpo_to_feature = {hpo: col for col, hpo in target_terms.items()}
-    target_hpo_ids = set(target_terms.values())
+    concepts = _symptom_concepts(cur, concept_to_hpo, target_terms)
 
     # Pull all acute-window condition concept IDs per patient
     sql = f"""
@@ -358,36 +446,12 @@ def extract_acute_symptoms_hpo(cur, concept_to_hpo, strict_antony=False):
     cohort_sql = 'SELECT person_id FROM "#antony_cohort"'
     cohort_ids = _fetch_df(cur, cohort_sql)
 
-    # Map condition_concept_id → HPO terms → feature columns
     # For each patient, OR across all condition records
-    patient_features = {pid: {col: 0 for col in target_terms}
-                        for pid in cohort_ids["person_id"]}
+    df = cohort_ids[["person_id"]].drop_duplicates().reset_index(drop=True)
+    for col, ids in concepts.items():
+        patients = set(raw.loc[raw["condition_concept_id"].isin(ids), "person_id"])
+        df[col] = df["person_id"].isin(patients).astype(int)
 
-    n_mapped_events = 0
-    n_total_events = len(raw)
-
-    for _, row in raw.iterrows():
-        pid = row["person_id"]
-        cid = int(row["condition_concept_id"])
-        hpo_ids = concept_to_hpo.get(cid, set())
-        for hpo_id in hpo_ids:
-            if hpo_id in target_hpo_ids:
-                col = hpo_to_feature[hpo_id]
-                if pid in patient_features:
-                    patient_features[pid][col] = 1
-                    n_mapped_events += 1
-
-    df = pd.DataFrame.from_dict(patient_features, orient="index")
-    df.index.name = "person_id"
-    df = df.reset_index()
-
-    # Ensure int dtype
-    for col in target_terms:
-        if col in df.columns:
-            df[col] = df[col].astype(int)
-
-    print(f"  Mapped {n_mapped_events:,} of {n_total_events:,} condition events "
-          f"to target HPO terms")
     print(f"  Extracted HPO symptom features for {len(df):,} patients")
     return df
 
@@ -591,10 +655,11 @@ def extract_acute_drugs(cur, min_patient_count=0, min_prevalence=0.01):
 
 # RxNorm ingredient concept IDs for systemic corticosteroids
 CORTICOSTEROID_RXNORM_ANCESTORS = (
-    1518254,   # Prednisone
-    1518978,   # Dexamethasone
+    1518254,   # Dexamethasone
+    1551099,   # Prednisone
     1506270,   # Methylprednisolone
-    1507705,   # Hydrocortisone (systemic)
+    975125,    # Hydrocortisone
+    1507705,   # Cortisone
     1550557,   # Prednisolone
     920458,    # Betamethasone
     903963,    # Triamcinolone
@@ -694,6 +759,7 @@ def extract_who_severity(cur):
     print("\n[Family E+] Extracting WHO severity one-hot...")
 
     imv_ancestors = ", ".join(str(c) for c in IMV_PROCEDURE_ANCESTORS)
+    imv_concepts = ", ".join(str(c) for c in IMV_PROCEDURE_CONCEPTS)
     ed_visits = ", ".join(str(c) for c in ED_VISIT_CONCEPTS)
 
     sql = f"""
@@ -712,6 +778,16 @@ def extract_who_severity(cur):
         JOIN {CDM_SCHEMA}.concept_ancestor ca
           ON ca.descendant_concept_id = po.procedure_concept_id
          AND ca.ancestor_concept_id IN ({imv_ancestors})
+        WHERE c.is_inpatient = 1
+
+        UNION
+
+        SELECT DISTINCT c.person_id
+        FROM cohort c
+        JOIN {CDM_SCHEMA}.procedure_occurrence po
+          ON po.person_id = c.person_id
+         AND po.procedure_date BETWEEN c.acute_start AND c.acute_end
+         AND po.procedure_concept_id IN ({imv_concepts})
         WHERE c.is_inpatient = 1
 
         UNION
@@ -800,8 +876,11 @@ def extract_demographics(cur):
 # ============================================================================
 
 # Ventilation / IMV concepts
-IMV_PROCEDURE_ANCESTORS = (4230167,)   # Artificial respiration (mechanical ventilation ancestor)
+IMV_PROCEDURE_ANCESTORS = (4230167,)   # Artificial ventilation
+IMV_PROCEDURE_CONCEPTS = (2106469,)    # Intubation, endotracheal, emergency procedure (CPT, not in the hierarchy)
 ECMO_PROCEDURE_ANCESTORS = (4052536,)  # Extracorporeal membrane oxygenation
+# CPT codes for ECMO are not below the SNOMED concept; they are found by name
+ECMO_PROCEDURE_NAME_PATTERN = "extracorporeal membrane oxygenation%"
 VENT_MODE_OBS_CONCEPT_ID = 3004921     # Ventilation mode observation
 
 # Remdesivir ingredient concept
@@ -812,7 +891,7 @@ def extract_treatment_measures(cur):
     """
     Extract treatment-measure features for inpatients.
 
-    - Length of hospital stay (numeric)
+    - Length of hospital stay (numeric, counted up to FEATURE_MAX_DAY days after the index date)
     - IMV indicator (mechanical ventilation)
     - ECMO indicator
     - Remdesivir during hospitalization indicator
@@ -825,6 +904,7 @@ def extract_treatment_measures(cur):
     print("\n[Family E] Extracting treatment measures (inpatient only)...")
 
     imv_ancestors = ", ".join(str(c) for c in IMV_PROCEDURE_ANCESTORS)
+    imv_concepts = ", ".join(str(c) for c in IMV_PROCEDURE_CONCEPTS)
     ecmo_ancestors = ", ".join(str(c) for c in ECMO_PROCEDURE_ANCESTORS)
     rds_ancestors = ", ".join(str(c) for c in REMDESIVIR_ANCESTORS)
 
@@ -839,7 +919,8 @@ def extract_treatment_measures(cur):
     los AS (
         SELECT
             person_id,
-            DAYS_BETWEEN(covid_index_date, discharge_date) AS f_tx_los
+            CASE WHEN DAYS_BETWEEN(covid_index_date, discharge_date) > {FEATURE_MAX_DAY} THEN {FEATURE_MAX_DAY}
+                 ELSE DAYS_BETWEEN(covid_index_date, discharge_date) END AS f_tx_los
         FROM inp_cohort
     ),
 
@@ -853,6 +934,15 @@ def extract_treatment_measures(cur):
         JOIN {CDM_SCHEMA}.concept_ancestor ca
           ON ca.descendant_concept_id = po.procedure_concept_id
          AND ca.ancestor_concept_id IN ({imv_ancestors})
+
+        UNION
+
+        SELECT DISTINCT c.person_id, 1 AS flag
+        FROM inp_cohort c
+        JOIN {CDM_SCHEMA}.procedure_occurrence po
+          ON po.person_id = c.person_id
+         AND po.procedure_date BETWEEN c.acute_start AND c.acute_end
+         AND po.procedure_concept_id IN ({imv_concepts})
     ),
 
     -- IMV: also check observation table (ventilation mode)
@@ -875,6 +965,17 @@ def extract_treatment_measures(cur):
         JOIN {CDM_SCHEMA}.concept_ancestor ca
           ON ca.descendant_concept_id = po.procedure_concept_id
          AND ca.ancestor_concept_id IN ({ecmo_ancestors})
+
+        UNION
+
+        SELECT DISTINCT c.person_id, 1 AS flag
+        FROM inp_cohort c
+        JOIN {CDM_SCHEMA}.procedure_occurrence po
+          ON po.person_id = c.person_id
+         AND po.procedure_date BETWEEN c.acute_start AND c.acute_end
+        JOIN {CDM_SCHEMA}.concept con
+          ON con.concept_id = po.procedure_concept_id
+         AND LOWER(con.concept_name) LIKE '{ECMO_PROCEDURE_NAME_PATTERN}'
     ),
 
     -- Remdesivir during hospitalization

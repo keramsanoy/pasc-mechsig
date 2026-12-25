@@ -90,7 +90,7 @@ ENVIRONMENT
 -----------
   PASC_ABLATION_ESTIMATOR rf (default) or lgbm; the --estimator flag overrides it
   PASC_ABLATION_WINDOWS   default all six: "w0_21,w0_30,w0_60,w0_90,w30_60,w60_90"
-  PASC_ABLATION_CONFIGS   default every key of pasc.analysis.ablation.ABLATION_REFERENCE
+  PASC_ABLATION_CONFIGS   default every entry of pasc.analysis.ablation.JOINT_SELECTION_CONFIGS
                           (lgbm: mechsig_all, mechsig_all_no_td, mechsig_all_no_eng and the own-selection
                           baselines baseline_ext, baseline_ext_no_td, baseline_ext_no_eng)
   PASC_ABLATION_WORKERS   default min(15, LSB_DJOB_NUMPROC-1)

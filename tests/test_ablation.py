@@ -37,11 +37,11 @@ def test_every_reference_nests_inside_its_mechanism_configuration():
     families = {
         "antony_comorbidities": ["f_comor_a"], "antony_symptoms": ["f_sym_x"], "antony_drugs": ["f_drug_d"],
         "antony_demographics": ["f_age"], "antony_treatment": ["f_tx_los"],
-        "ext_features": ["f_ext_bmi_last"], "engagement_controls": ["f_eng_has_pcp_pre_index"],
+        "ext_features": ["f_ext_bmi_last"], "engagement_controls": ["f_eng_n_encounters_pre_index_1y"],
         "mechsig_viral": ["f_ind_viral_a"], "mechsig_immuno": ["f_ind_immuno_b"], "mechsig_endo": ["f_ind_endo_c"],
         "mechsig_exploratory": [], "numeric_labs": ["f_lab_w0_90_crp_peak"], "cbc_indices": [],
         "lab_trajectories": [], "temporal_trends": [],
-        "composites": ["f_comp_td_multisystem_late"], "cross_window_summaries": [],
+        "composites": ["f_comp_td_multisystem_late"], "symptom_proxies": ["f_comp_gi_endoscopy"], "cross_window_summaries": [],
     }
     configs = build_enhanced_model_configs(families)
     for mech, ref in ABLATION_REFERENCE.items():

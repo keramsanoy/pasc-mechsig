@@ -1,0 +1,223 @@
+concept_id,concept_name,stands_for_id,stands_for_name
+43020461,Acute ST segment elevation myocardial infarction involving left main coronary artery,312327,Acute myocardial infarction
+45771045,Acute exacerbation of asthma,317009,Asthma
+46270082,Acute exacerbation of mild persistent asthma,317009,Asthma
+46273487,Acute exacerbation of moderate persistent asthma,317009,Asthma
+443801,Exercise-induced asthma,317009,Asthma
+4108832,Atrial fibrillation and flutter,313217,Atrial fibrillation
+40480668,Chronic inflammatory demyelinating polyneuropathy,434621,Autoimmune disease
+4137430,Idiopathic thrombocytopenic purpura,434621,Autoimmune disease
+40479572,Infarct of cerebrum due to iatrogenic cerebrovascular accident,443454,Cerebral infarction
+765899,Dissecting aneurysm of cerebral artery,381591,Cerebrovascular disease
+313272,Puerperal cerebrovascular disorder with antenatal complication,381591,Cerebrovascular disease
+4096671,Malnutrition-related diabetes mellitus with peripheral circulatory complications,442793,Complication due to diabetes mellitus
+4096670,Malnutrition-related diabetes mellitus with renal complications,442793,Complication due to diabetes mellitus
+37312218,Neuropathy due to type 1 diabetes mellitus,442793,Complication due to diabetes mellitus
+4252356,O/E - left eye proliferative diabetic retinopathy,442793,Complication due to diabetes mellitus
+4215961,O/E - left eye stable treated proliferative diabetic retinopathy,442793,Complication due to diabetes mellitus
+4255401,O/E - right eye proliferative diabetic retinopathy,442793,Complication due to diabetes mellitus
+4212441,O/E - right eye stable treated proliferative diabetic retinopathy,442793,Complication due to diabetes mellitus
+4198296,Type 2 diabetes mellitus with neuropathic arthropathy,442793,Complication due to diabetes mellitus
+42872402,Coronary arteriosclerosis in native artery,317576,Coronary arteriosclerosis
+43021821,Coronary arteriosclerosis in native artery of transplanted heart,317576,Coronary arteriosclerosis
+77310,Deep vein phlebitis and thrombophlebitis of the leg,4133004,Deep venous thrombosis
+436092,Pick's disease,4182210,Dementia
+443012,Diabetes mellitus during pregnancy - baby delivered,201820,Diabetes mellitus
+192691,Diabetes mellitus during pregnancy - baby not yet delivered,201820,Diabetes mellitus
+4062686,Diabetes mellitus in the puerperium - baby delivered during previous episode of care,201820,Diabetes mellitus
+4008576,Diabetes mellitus without complication,201820,Diabetes mellitus
+44782715,Chronic peripheral venous hypertension with lower extremity complication,134057,Disorder of cardiovascular system
+313219,Phlebitis and thrombophlebitis,134057,Disorder of cardiovascular system
+4167085,Pulmonary heart disease,134057,Disorder of cardiovascular system
+437899,Acute and subacute bacterial endocarditis,441589,Endocarditis
+4108805,Acute and subacute endocarditis,441589,Endocarditis
+4169568,Rheumatic endocarditis,441589,Endocarditis
+4134890,Right heart failure,316139,Heart failure
+199839,External hemorrhoids without complication,195562,Hemorrhoids
+4305808,Hemorrhoids without complication,195562,Hemorrhoids
+201322,Internal hemorrhoids without complication,195562,Hemorrhoids
+314423,"Benign essential hypertension complicating pregnancy, childbirth and the puerperium - not delivered",316866,Hypertensive disorder
+192684,"Renal hypertension complicating pregnancy, childbirth and the puerperium - not delivered",316866,Hypertensive disorder
+136760,Transient hypertension of pregnancy - not delivered,316866,Hypertensive disorder
+4062906,Transient hypertension of pregnancy with postnatal complication,316866,Hypertensive disorder
+43020938,Adjustment insomnia,436962,Insomnia
+4283230,Terminal insomnia,436962,Insomnia
+40486563,Carcinoma of female breast,443392,Malignant neoplastic disease
+44808122,Diffuse large B-cell lymphoma,443392,Malignant neoplastic disease
+4300704,Diffuse large B-cell lymphoma (nodal/systemic with skin involvement),443392,Malignant neoplastic disease
+44783285,Endometrial stromal sarcoma,443392,Malignant neoplastic disease
+40492507,Infiltrating duct carcinoma of female breast,443392,Malignant neoplastic disease
+759932,Infiltrating duct carcinoma of left female breast,443392,Malignant neoplastic disease
+759933,Infiltrating duct carcinoma of right female breast,443392,Malignant neoplastic disease
+4098954,Klatskin's tumor,443392,Malignant neoplastic disease
+4300783,"Lymphoplasmacytic B-cell lymphoma, nodal/systemic with skin involvement",443392,Malignant neoplastic disease
+4095589,Malignant melanoma of ear and/or external auditory canal,443392,Malignant neoplastic disease
+4091467,Malignant neoplasm of axillary tail of female breast,443392,Malignant neoplastic disease
+4092511,Malignant neoplasm of central part of female breast,443392,Malignant neoplastic disease
+4089777,Malignant neoplasm of connective and soft tissue of hip and lower limb,443392,Malignant neoplastic disease
+4092235,Malignant neoplasm of connective and soft tissue of upper limb and shoulder,443392,Malignant neoplastic disease
+4157332,Malignant neoplasm of female breast,443392,Malignant neoplastic disease
+4095740,Malignant neoplasm of lower-inner quadrant of female breast,443392,Malignant neoplastic disease
+4091466,Malignant neoplasm of lower-outer quadrant of female breast,443392,Malignant neoplastic disease
+4157447,Malignant neoplasm of male breast,443392,Malignant neoplastic disease
+4091464,Malignant neoplasm of nipple and areola of female breast,443392,Malignant neoplastic disease
+4091469,Malignant neoplasm of nipple and areola of male breast,443392,Malignant neoplastic disease
+133150,Malignant neoplasm of skin of lower limb and hip,443392,Malignant neoplastic disease
+4091336,Malignant neoplasm of skin of upper limb and shoulder,443392,Malignant neoplastic disease
+4092512,Malignant neoplasm of upper-inner quadrant of female breast,443392,Malignant neoplastic disease
+4091465,Malignant neoplasm of upper-outer quadrant of female breast,443392,Malignant neoplastic disease
+36684461,Marginal zone lymphoma of spleen,443392,Malignant neoplastic disease
+36684467,Merkel cell carcinoma of face,443392,Malignant neoplastic disease
+35617653,Merkel cell carcinoma of left lower limb,443392,Malignant neoplastic disease
+37016171,Merkel cell carcinoma of lower limb,443392,Malignant neoplastic disease
+133711,Overlapping malignant neoplasm of female breast,443392,Malignant neoplastic disease
+4003684,Overlapping malignant neoplasm of male breast,443392,Malignant neoplastic disease
+36684817,Primary malignant neoplasm of axillary tail of left female breast,443392,Malignant neoplastic disease
+36684820,Primary malignant neoplasm of axillary tail of right female breast,443392,Malignant neoplastic disease
+36712934,Primary malignant neoplasm of bilateral female breasts,443392,Malignant neoplastic disease
+432845,Primary malignant neoplasm of central portion of female breast,443392,Malignant neoplastic disease
+36684819,Primary malignant neoplasm of central portion of female left breast,443392,Malignant neoplastic disease
+36684821,Primary malignant neoplasm of central portion of female right breast,443392,Malignant neoplastic disease
+137809,Primary malignant neoplasm of female breast,443392,Malignant neoplastic disease
+36684818,Primary malignant neoplasm of female left breast,443392,Malignant neoplastic disease
+765123,Primary malignant neoplasm of female right breast,443392,Malignant neoplastic disease
+435485,Primary malignant neoplasm of ill-defined site,443392,Malignant neoplastic disease
+37208047,Primary malignant neoplasm of left male breast,443392,Malignant neoplastic disease
+432263,Primary malignant neoplasm of lower inner quadrant of female breast,443392,Malignant neoplastic disease
+441515,Primary malignant neoplasm of lower outer quadrant of female breast,443392,Malignant neoplastic disease
+135489,Primary malignant neoplasm of male breast,443392,Malignant neoplastic disease
+256646,"Primary malignant neoplasm of middle lobe, bronchus or lung",443392,Malignant neoplastic disease
+37208048,Primary malignant neoplasm of right male breast,443392,Malignant neoplastic disease
+440956,Primary malignant neoplasm of upper inner quadrant of female breast,443392,Malignant neoplastic disease
+261236,"Primary malignant neoplasm of upper lobe, bronchus or lung",443392,Malignant neoplastic disease
+436353,Primary malignant neoplasm of upper outer quadrant of female breast,443392,Malignant neoplastic disease
+40488812,Sarcoma of dendritic cells (accessory cells),443392,Malignant neoplastic disease
+40489945,Sarcoma upper outer quadrant of female breast,443392,Malignant neoplastic disease
+36717048,Well-differentiated neuroendocrine carcinoma of thymus,443392,Malignant neoplastic disease
+608866,Bilateral metastatic malignant neoplasm to ovaries,432851,Metastatic malignant neoplasm
+4141245,Carcinomatosis,432851,Metastatic malignant neoplasm
+4114343,Carcinomatosis of peritoneal cavity,432851,Metastatic malignant neoplasm
+3654457,Carcinomatosis of peritoneum,432851,Metastatic malignant neoplasm
+4042194,Malignant meningitis,432851,Metastatic malignant neoplasm
+4166589,Metastasis to digestive organs,432851,Metastatic malignant neoplasm
+4123439,Metastasis to head and neck lymph node,432851,Metastatic malignant neoplasm
+43531596,Metastasis to lymph node from adenocarcinoma,432851,Metastatic malignant neoplasm
+36716990,Metastatic adenocarcinoma to bone,432851,Metastatic malignant neoplasm
+608928,Metastatic adenocarcinoma to left lung,432851,Metastatic malignant neoplasm
+608927,Metastatic adenocarcinoma to right lung,432851,Metastatic malignant neoplasm
+45767695,Metastatic carcinoid tumor,432851,Metastatic malignant neoplasm
+193144,Metastatic malignant neoplasm to adrenal gland,432851,Metastatic malignant neoplasm
+442252,Metastatic malignant neoplasm to axillary lymph nodes,432851,Metastatic malignant neoplasm
+4246352,Metastatic malignant neoplasm to axillary tail of female breast,432851,Metastatic malignant neoplasm
+760916,Metastatic malignant neoplasm to bilateral lungs,432851,Metastatic malignant neoplasm
+78097,Metastatic malignant neoplasm to bone,432851,Metastatic malignant neoplasm
+4246450,Metastatic malignant neoplasm to bone marrow,432851,Metastatic malignant neoplasm
+4246451,Metastatic malignant neoplasm to brain,432851,Metastatic malignant neoplasm
+378087,Metastatic malignant neoplasm to brain and spinal cord,432851,Metastatic malignant neoplasm
+603292,Metastatic malignant neoplasm to breast,432851,Metastatic malignant neoplasm
+4312284,Metastatic malignant neoplasm to bronchus,432851,Metastatic malignant neoplasm
+4312290,Metastatic malignant neoplasm to cerebral meninges,432851,Metastatic malignant neoplasm
+4311764,Metastatic malignant neoplasm to chest wall,432851,Metastatic malignant neoplasm
+36683301,Metastatic malignant neoplasm to colon and/or rectum,432851,Metastatic malignant neoplasm
+4311876,Metastatic malignant neoplasm to diaphragm,432851,Metastatic malignant neoplasm
+442188,Metastatic malignant neoplasm to duodenum,432851,Metastatic malignant neoplasm
+4312950,Metastatic malignant neoplasm to epitrochlear lymph nodes,432851,Metastatic malignant neoplasm
+140960,Metastatic malignant neoplasm to female breast,432851,Metastatic malignant neoplasm
+201240,Metastatic malignant neoplasm to female genital organ,432851,Metastatic malignant neoplasm
+4313079,Metastatic malignant neoplasm to gallbladder,432851,Metastatic malignant neoplasm
+4247962,Metastatic malignant neoplasm to gastrointestinal tract,432851,Metastatic malignant neoplasm
+608735,Metastatic malignant neoplasm to genital organ,432851,Metastatic malignant neoplasm
+4313088,Metastatic malignant neoplasm to iliac lymph nodes,432851,Metastatic malignant neoplasm
+194585,Metastatic malignant neoplasm to inguinal lymph nodes,432851,Metastatic malignant neoplasm
+192568,Metastatic malignant neoplasm to intra-abdominal lymph nodes,432851,Metastatic malignant neoplasm
+4312024,Metastatic malignant neoplasm to intrahepatic bile ducts,432851,Metastatic malignant neoplasm
+200959,Metastatic malignant neoplasm to intrapelvic lymph nodes,432851,Metastatic malignant neoplasm
+439751,Metastatic malignant neoplasm to intrathoracic lymph nodes,432851,Metastatic malignant neoplasm
+196053,Metastatic malignant neoplasm to kidney,432851,Metastatic malignant neoplasm
+200348,Metastatic malignant neoplasm to large intestine,432851,Metastatic malignant neoplasm
+4234267,Metastatic malignant neoplasm to lateral axillary lymph nodes,432851,Metastatic malignant neoplasm
+601143,Metastatic malignant neoplasm to left adrenal gland,432851,Metastatic malignant neoplasm
+46273652,Metastatic malignant neoplasm to left lung,432851,Metastatic malignant neoplasm
+4281027,Metastatic malignant neoplasm to left ovary,432851,Metastatic malignant neoplasm
+198700,Metastatic malignant neoplasm to liver,432851,Metastatic malignant neoplasm
+254591,Metastatic malignant neoplasm to lung,432851,Metastatic malignant neoplasm
+318096,Metastatic malignant neoplasm to lymph node,432851,Metastatic malignant neoplasm
+440341,Metastatic malignant neoplasm to lymph nodes of face,432851,Metastatic malignant neoplasm
+442183,Metastatic malignant neoplasm to lymph nodes of head,432851,Metastatic malignant neoplasm
+442182,Metastatic malignant neoplasm to lymph nodes of lower limb,432851,Metastatic malignant neoplasm
+320342,Metastatic malignant neoplasm to lymph nodes of multiple sites,432851,Metastatic malignant neoplasm
+442181,Metastatic malignant neoplasm to lymph nodes of neck,432851,Metastatic malignant neoplasm
+434298,Metastatic malignant neoplasm to lymph nodes of upper limb,432851,Metastatic malignant neoplasm
+4315538,Metastatic malignant neoplasm to maxillary sinus,432851,Metastatic malignant neoplasm
+4313792,Metastatic malignant neoplasm to mediastinal lymph nodes,432851,Metastatic malignant neoplasm
+434875,Metastatic malignant neoplasm to mediastinum,432851,Metastatic malignant neoplasm
+4315547,Metastatic malignant neoplasm to neck,432851,Metastatic malignant neoplasm
+373425,Metastatic malignant neoplasm to nervous system,432851,Metastatic malignant neoplasm
+4314487,Metastatic malignant neoplasm to omentum,432851,Metastatic malignant neoplasm
+199752,Metastatic malignant neoplasm to ovary,432851,Metastatic malignant neoplasm
+4248192,Metastatic malignant neoplasm to pancreas,432851,Metastatic malignant neoplasm
+4248198,Metastatic malignant neoplasm to pectoral axillary lymph nodes,432851,Metastatic malignant neoplasm
+4313916,Metastatic malignant neoplasm to pelvis,432851,Metastatic malignant neoplasm
+4315805,Metastatic malignant neoplasm to peritoneum,432851,Metastatic malignant neoplasm
+72266,Metastatic malignant neoplasm to pleura,432851,Metastatic malignant neoplasm
+4314337,Metastatic malignant neoplasm to prostate,432851,Metastatic malignant neoplasm
+4311322,Metastatic malignant neoplasm to rectosigmoid junction,432851,Metastatic malignant neoplasm
+253717,Metastatic malignant neoplasm to respiratory tract,432851,Metastatic malignant neoplasm
+4315672,Metastatic malignant neoplasm to retroperitoneal lymph nodes,432851,Metastatic malignant neoplasm
+4315806,Metastatic malignant neoplasm to retroperitoneum,432851,Metastatic malignant neoplasm
+196925,Metastatic malignant neoplasm to retroperitoneum and peritoneum,432851,Metastatic malignant neoplasm
+601141,Metastatic malignant neoplasm to right adrenal gland,432851,Metastatic malignant neoplasm
+4313926,Metastatic malignant neoplasm to right lower lobe of lung,432851,Metastatic malignant neoplasm
+46270513,Metastatic malignant neoplasm to right lung,432851,Metastatic malignant neoplasm
+4281030,Metastatic malignant neoplasm to right ovary,432851,Metastatic malignant neoplasm
+4314342,Metastatic malignant neoplasm to right upper lobe of lung,432851,Metastatic malignant neoplasm
+136354,Metastatic malignant neoplasm to skin,432851,Metastatic malignant neoplasm
+4313931,Metastatic malignant neoplasm to skin of breast,432851,Metastatic malignant neoplasm
+198371,Metastatic malignant neoplasm to small intestine,432851,Metastatic malignant neoplasm
+4312944,Metastatic malignant neoplasm to soft tissues,432851,Metastatic malignant neoplasm
+4311342,Metastatic malignant neoplasm to spinal cord,432851,Metastatic malignant neoplasm
+442173,Metastatic malignant neoplasm to spleen,432851,Metastatic malignant neoplasm
+4311344,Metastatic malignant neoplasm to sternum,432851,Metastatic malignant neoplasm
+4313217,Metastatic malignant neoplasm to trachea,432851,Metastatic malignant neoplasm
+4314071,Metastatic malignant neoplasm to trunk,432851,Metastatic malignant neoplasm
+4158910,Metastatic malignant neoplasm to unknown site,432851,Metastatic malignant neoplasm
+4312802,Metastatic malignant neoplasm to urinary bladder,432851,Metastatic malignant neoplasm
+78987,Metastatic malignant neoplasm to urinary system,432851,Metastatic malignant neoplasm
+4315802,Metastatic malignant neoplasm to vertebral column,432851,Metastatic malignant neoplasm
+4313226,Metastatic malignant neoplasm to vulva,432851,Metastatic malignant neoplasm
+600854,Metastatic small cell neuroendocrine carcinoma to liver,432851,Metastatic malignant neoplasm
+608933,Metastatic squamous cell carcinoma to left lung,432851,Metastatic malignant neoplasm
+608855,Metastatic squamous cell carcinoma to liver,432851,Metastatic malignant neoplasm
+35206321,Secondary and unspecified malignant neoplasm of intra-abdominal lymph nodes,432851,Metastatic malignant neoplasm
+192269,Secondary carcinoma of gastrointestinal tract,432851,Metastatic malignant neoplasm
+44806773,Secondary malignant neoplasm of liver and intrahepatic bile duct,432851,Metastatic malignant neoplasm
+45586027,Secondary malignant neoplasm of unspecified lung,432851,Metastatic malignant neoplasm
+4233629,Widespread metastatic malignant neoplastic disease,432851,Metastatic malignant neoplasm
+4154704,Myocardial infarction with complication,4329847,Myocardial infarction
+320743,Rheumatic myocarditis,314383,Myocarditis
+439893,Maternal obesity syndrome,433736,Obesity
+43020432,Atherosclerosis of native arteries of the extremities,321052,Peripheral vascular disease
+314965,Embolism and thrombosis of an arm or leg artery,321052,Peripheral vascular disease
+44782441,Intermittent claudication due to atherosclerosis of native artery of limb,321052,Peripheral vascular disease
+46270348,Ulcer of ankle due to atherosclerosis of native artery of limb,321052,Peripheral vascular disease
+46270350,Ulcer of calf due to atherosclerosis of native artery of limb,321052,Peripheral vascular disease
+443410,Infective pneumonia,255848,Pneumonia
+135601,Pre-eclampsia or eclampsia with pre-existing hypertension - delivered,439393,Pre-eclampsia
+136743,Pre-eclampsia or eclampsia with pre-existing hypertension - not delivered,439393,Pre-eclampsia
+438490,Severe pre-eclampsia - delivered,439393,Pre-eclampsia
+132685,Severe pre-eclampsia - not delivered,439393,Pre-eclampsia
+4057976,Severe pre-eclampsia with postnatal complication,439393,Pre-eclampsia
+4056481,Isolated proteinuria with specified morphological lesion,75650,Proteinuria
+4056483,"Isolated proteinuria with specified morphological lesion, diffuse concentric glomerulonephritis",75650,Proteinuria
+4059122,"Isolated proteinuria with specified morphological lesion, diffuse membranous glomerulonephritis",75650,Proteinuria
+4055901,"Isolated proteinuria with specified morphological lesion, diffuse mesangial proliferative glomerulonephritis",75650,Proteinuria
+4059124,"Isolated proteinuria with specified morphological lesion, diffuse mesangiocapillary glomerulonephritis",75650,Proteinuria
+4059121,"Isolated proteinuria with specified morphological lesion, focal and segmental glomerular lesions",75650,Proteinuria
+4059585,"Isolated proteinuria with specified morphological lesion, minor glomerular abnormality",75650,Proteinuria
+433545,Obstetric blood-clot pulmonary embolism with antenatal complication,440417,Pulmonary embolism
+437060,Obstetric blood-clot pulmonary embolism with postnatal complication,440417,Pulmonary embolism
+4163244,Unilateral emphysema,261325,Pulmonary emphysema
+443412,Type 1 diabetes mellitus without complication,201254,Type 1 diabetes mellitus
+4193704,Type 2 diabetes mellitus without complication,201826,Type 2 diabetes mellitus
+318784,Varicose veins of lower extremity with ulcer,318169,Varicose veins of lower extremity
+435023,Mild hyperemesis-not delivered,441408,Vomiting

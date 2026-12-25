@@ -25,15 +25,15 @@ WINDOWS="w0_21 w0_30 w0_60 w0_90 w30_60 w60_90"
 OUT="$REPO_DIR/results/lgbm_robustness_sets"
 EXPECT="${PASC_LGBM_EXPECT:-168345,2102}"
 RUN="python scripts/run_mechanism_ablation.py --estimator lgbm"
-mkdir -p "$REPO_DIR/logs"
+mkdir -p "$LOG_DIR"
 
 # submit <job name> <dependency or ""> <command>; prints the LSF job id
 submit() {
     local name="$1" dep="$2" cmd="$3" dep_args=()
     [[ -n "$dep" ]] && dep_args=(-w "$dep")
     bsub -P "$LSF_ALLOCATION" -J "$name" "${dep_args[@]}" \
-         -o "$REPO_DIR/logs/${name}_%J.out" \
-         -e "$REPO_DIR/logs/${name}_%J.err" \
+         -o "$LOG_DIR/${name}_%J.out" \
+         -e "$LOG_DIR/${name}_%J.err" \
          -W "${LSF_WALL:-08:00}" -M 32000 -n 16 -q "$LSF_QUEUE" \
          -R "span[hosts=1]" -R "rusage[mem=32000]" \
          "source ~/.bashrc; conda activate $CONDA_ENV; \

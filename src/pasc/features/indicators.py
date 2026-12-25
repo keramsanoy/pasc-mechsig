@@ -21,13 +21,8 @@ from pasc.features.signals import (
 )
 
 
-# SARS-CoV-2 NAA / antigen concept set used by the viral-persistence
-# indicators. Combines the original 5 OMOP IDs (which cover the dominant
-# MSH PCR assays) with a LOINC-coded expansion that catches additional
-# NAA / antigen panels and target-gene-specific assays seen in MSH's
-# CDMPHI.measurement. Broader concept coverage + the value_source_value
-# fallback (see _compile_meas_persistent_positivity) together address the
-# near-zero raw prevalence of MEAS_PERSISTENT_POSITIVITY.
+# SARS-CoV-2 RNA tests used by the viral-persistence indicators: the five concepts of the cohort definition
+# and eight LOINC codes, all looked up in CDMPHI.concept. LOINC 94558-4 is the only antigen test in the list.
 _SARS_COV2_TEST_CONCEPTS = (
     ConceptSpec(
         kind=ConceptSourceKind.DIRECT_IDS,
@@ -36,22 +31,18 @@ _SARS_COV2_TEST_CONCEPTS = (
     ConceptSpec(
         kind=ConceptSourceKind.LOINC_CODES,
         loinc_codes=(
-            # NAA (PCR) — pathogen-level
-            "94500-6",  # SARS-CoV-2 RNA NAA Pres (Resp)
-            "94309-2",  # SARS-CoV-2 RNA NAA Pres (XXX)
-            "94759-8",  # SARS-CoV-2 RNA NAA Pres (Nph)
-            "94660-8",  # SARS-CoV-2 RNA NAA (Resp, qual)
-            "94306-8",  # SARS-CoV-2 RNA Pnl
-            # NAA — target-gene specific
-            "94531-1",  # SARS-CoV-2 N gene NAA
-            "94534-5",  # SARS-CoV-2 N gene NAA
-            "94565-9",  # SARS-CoV-2 RdRp gene NAA
-            "94308-4",  # SARS-CoV-2 N gene NAA
-            # Antigen
-            "94558-4",  # SARS-CoV-2 Ag IA.rapid (Resp)
-            "95406-5",  # SARS-CoV-2 Ag (Resp)
-            "94640-0",  # SARS-CoV-2 Ag IA.rapid (Nph)
-            "94769-7",  # SARS-CoV-2 Ag (Resp)
+            "94500-6",  # RNA, respiratory specimen, NAA with probe detection
+            "94309-2",  # RNA, specimen, NAA with probe detection
+            "94759-8",  # RNA, nasopharynx, NAA with probe detection
+            "94660-8",  # RNA, serum or plasma, NAA with probe detection
+            "94306-8",  # RNA panel, specimen, NAA with probe detection
+            "94531-1",  # RNA panel, respiratory specimen, NAA with probe detection
+            "94534-5",  # RdRp gene, respiratory specimen, NAA with probe detection
+            "94565-9",  # RNA, nasopharynx, NAA with non-probe detection
+            "94308-4",  # N gene, specimen, nucleic acid test
+            "95406-5",  # RNA, nose, NAA with probe detection
+            "94640-0",  # S gene, respiratory specimen, NAA with probe detection
+            "94558-4",  # Antigen, respiratory specimen, rapid immunoassay
         ),
     ),
 )
@@ -61,10 +52,8 @@ _SARS_COV2_TEST_CONCEPTS = (
 # Canonical SARS-CoV-2 PCR/antigen value_as_concept_id sets
 # ----------------------------------------------------------------------------
 # Source: concept-id audit (2026-05-01) cross-referenced against the
-# OMOP standard vocabulary on Mount Sinai CDMPHI. Earlier code conflated
-# 45877985 with "Negative"; OMOP defines it as "Detected" (a positive
-# marker), and this caused ~100k positive rows / ~83k cohort patients to
-# be mis-classified.
+# OMOP standard vocabulary on Mount Sinai CDMPHI. 45877985 is "Detected", a
+# positive result.
 # ============================================================================
 COVID_PCR_POSITIVE_VALUES = (45884084, 45877985, 36715206)   # Positive, Detected, Presumptive positive
 # Confirmed-positive subset -- excludes 36715206 'Presumptive positive' (an
@@ -77,6 +66,26 @@ COVID_PCR_INCONCLUSIVE_VALUES = (45877990, 46237613, 45884199)
 # Combined pos+neg, used by MEAS_PERSISTENT_POSITIVITY handlers that need
 # to detect run-breaks (positive followed by negative => not persistent).
 COVID_PCR_POS_OR_NEG_VALUES = COVID_PCR_POSITIVE_VALUES + COVID_PCR_NEGATIVE_VALUES
+
+
+# COVID-19 itself is not a second infection: these are left out of the pneumonia and respiratory-infection indicators.
+COVID_RESPIRATORY_ANCESTORS = (
+    3661408,   # Pneumonia caused by SARS-CoV-2
+    40479642,  # Pneumonia caused by severe acute respiratory syndrome coronavirus
+)
+# Recorded in early 2020 for COVID-19 pneumonia. The concept itself is left out, its specific descendants stay.
+UNSPECIFIED_VIRAL_PNEUMONIA = (261326,)   # Viral pneumonia
+
+# Forms that act locally: excluded where the definition means systemic treatment.
+LOCAL_DRUG_FORMS = (
+    "%cream%", "%ointment%", "%lotion%", "%topical%", "% gel%", "%eye%", "%ear %", "%ophth%", "%otic%", "%nasal%",
+    "%suppos%", "%rectal%", "%enema%", "%shampoo%", "%foam%", "%mouth%",
+)
+# Heparin that keeps a catheter or line open is not anticoagulation.
+HEPARIN_LINE_SOLUTIONS = (
+    "%flush%", "%heparin%lock%", "%100 unit/ml%syringe%", "%10 unit/ml%syringe%", "%1,000 unit/500 ml%",
+    "%2,000 unit/1,000 ml%", "%4,000 unit/1,000 ml%", "%5,000 unit/500 ml%",
+)
 
 
 # ============================================================================
@@ -97,32 +106,6 @@ class ViralIndicator(Enum):
         min_episodes=2,
     )
 
-    ANY_SARS_COV2_TEST = IndicatorSpec(
-        label="Any SARS-CoV-2 PCR/antigen test recorded (any result)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(706169, 586526, 706170, 706163, 723476)),
-        ),
-    )
-
-    # PCR/antigen positivity: include all OMOP value_as_concept_ids that
-    # signal a positive result. The concept-id audit (2026-05-01) found that
-    # 45877985 = "Detected" (NOT "Negative" as previously commented) and
-    # is a positive marker; restricting to 45884084 alone missed ~100k
-    # "Detected" rows / ~83k cohort patients. Negative concepts are
-    # 45880296 ("Not detected"), 45878583 ("Negative"), 1261264.
-    # Inconclusive: 45877990, 46237613, 45884199.
-    ANY_POS_SARS_COV2_TEST = IndicatorSpec(
-        label="Any positive PCR/antigen test (>=1 positive)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(706169, 586526, 706170, 706163, 723476)),
-        ),
-        value_concept_ids=COVID_PCR_POSITIVE_VALUES,  # was: (45884084,) — missed 100k "Detected" rows
-    )
-
     REPEATED_POS_SARS_COV2_TEST = IndicatorSpec(
         label="Repeated positive PCR/antigen tests (>=2 positives)",
         kind=IndicatorKind.MEAS_REPEAT_AT_LEAST_N,
@@ -134,22 +117,10 @@ class ViralIndicator(Enum):
         min_count_per_person=2,
     )
 
-    # Persistent positivity: positive -> positive with NO intervening negative.
-    # Distinguishes unresolved persistence from reinfection (positive -> negative
-    # -> positive). Strict variant requires >=1 positive at day >=30 from
-    # postcovid_window_start, operationalizing the post-acute viral-reservoir
-    # hypothesis (Proal et al. Nat Immunol 2023; Chen et al. eLife 2023).
-    #
-    # NOTE: For w0_21 (and any w0_N with N<30) the strict variant is
-    # structurally zero by construction -- no positives can satisfy the
-    # post-acute anchor. REPEATED_POS_SARS_COV2_TEST remains the acute-window
-    # persistence proxy. value_concept_ids includes BOTH Positive (45884084)
-    # AND Negative (45877985) -- handler reads both to detect run breaks.
-    # The handler additionally falls back to value_source_value text
-    # matching ("Positive"/"Detected"/"Negative"/"Not Detected") when
-    # value_as_concept_id is NULL, since MSH (CDMPHI) PCR results are
-    # frequently stored as text rather than concept-mapped. The
-    # "no intervening negative" semantic is preserved.
+    # Persistent positivity: positive -> positive with no negative in between, which separates persistence from
+    # reinfection (Proal et al. Nat Immunol 2023; Chen et al. eLife 2023). The strict variant needs a positive at
+    # least 21 days after the index date, so it is zero in windows that end before day 21. The query reads
+    # positive and negative results, from value_as_concept_id or, where that is NULL, from the result text.
     PERSISTENT_POS_SARS_COV2_STRICT = IndicatorSpec(
         label="Persistent SARS-CoV-2 positivity (index pos + >=1 in-window positive >=21d post-index, no intervening negative)",
         kind=IndicatorKind.MEAS_PERSISTENT_POSITIVITY,
@@ -187,150 +158,119 @@ class ViralIndicator(Enum):
         value_concept_ids=COVID_PCR_POS_OR_NEG_VALUES,  # was: (45884084, 45877985)
     )
 
+    # PCR and other DNA tests only; the source patterns require "pcr" because "%ebv%" also finds antibody tests.
     EBV_PCR_ANY_VALUE = IndicatorSpec(
-        label="EBV DNA PCR (any result/value recorded)",
+        label="EBV DNA test (any result/value recorded)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(
-                kind=ConceptSourceKind.LOINC_CODES,
-                loinc_codes=("32585-2", "43730-1", "47982-4", "100677-4", "100678-2"),
-            ),
-            ConceptSpec(
-                kind=ConceptSourceKind.DIRECT_IDS,
-                direct_ids=(3014258, 3050637, 3037329, 3043849),  # PCR qualitative, viral load variants
-            ),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                3050637,  # EBV DNA [Log #/volume] in Specimen
+                3032629,  # EBV DNA [#/volume] in Cerebral spinal fluid
+                3043849,  # EBV DNA [Units/volume] in Serum or Plasma
+                3037329,  # EBV DNA [#/volume] in Blood
+                3017470,  # EBV DNA [Presence] in Tissue
+                3014258,  # EBV DNA [Presence] in Specimen
+                3000453,  # EBV DNA [#/volume] in Specimen
+                3050079,  # EBV DNA [#/volume] in Serum or Plasma
+                1761893,  # EBV DNA [Log #/volume] in Serum or Plasma
+                1761344,  # EBV DNA [Log #/volume] in Blood
+            )),
         ),
-        source_value_patterns=("%ebv%", "%epstein%barr%"),
-        require_any_value=True,
-    )
-
-    EBV_ANTIBODY = IndicatorSpec(
-        label="EBV antibodies (IgM capsid or IgG early diffuse)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(
-                kind=ConceptSourceKind.DIRECT_IDS,
-                direct_ids=(3007844, 3029892),  # IgM capsid (acute), IgG early diffuse (reactivation)
-            ),
-        ),
-        source_value_patterns=("%ebv%antibod%", "%ebv%igg%", "%ebv%igm%", "%epstein%barr%antibod%"),
+        source_value_patterns=("%ebv%pcr%", "%epstein%pcr%"),
         require_any_value=True,
     )
 
     CMV_PCR_ANY_VALUE = IndicatorSpec(
-        label="CMV DNA PCR (any result/value recorded)",
+        label="CMV DNA test (any result/value recorded)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(37172169,)),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                43055120,  # CMV DNA [Units/volume] in Serum or Plasma
+                43055121,  # CMV DNA [log units/volume] in Serum or Plasma
+                3036319,   # CMV DNA [Presence] in Blood
+                3020229,   # CMV DNA [Presence] in Specimen
+                3011927,   # CMV DNA [Presence] in Cerebral spinal fluid
+            )),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(37172169,)),   # CMV DNA arbitrary concentration
         ),
+        exclude_source_patterns=("%elisa%",),   # an antibody test mapped to a DNA concept
         require_any_value=True,
     )
 
     HHV6_PCR_ANY_VALUE = IndicatorSpec(
-        label="HHV-6 DNA PCR (any result/value recorded)",
+        label="HHV-6 DNA test (any result/value recorded)",
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(
-                kind=ConceptSourceKind.DIRECT_IDS,
-                direct_ids=(3031625, 3049401, 3052811, 1761324, 3029493, 3965815),
-            ),
+            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
+                3047693,  # HHV-6 DNA panel - Specimen
+                3049314,  # HHV-6 DNA [Log #/volume] in Specimen
+                21493358,  # HHV-6 DNA [Presence] in Cerebral spinal fluid
+                3031625,  # HHV-6 DNA [#/volume] in Blood
+                3049401,  # HHV-6 DNA [Identifier] in Serum or Plasma
+                3052811,  # HHV-6 DNA [Identifier] in Specimen
+                1761324,  # HHV-6 DNA [Log #/volume] in Blood
+                3029493,  # HHV-6 DNA [Presence] in Blood
+                3965815,  # HHV-6 DNA [Units/volume] in Blood
+            )),
         ),
-        source_value_patterns=("%hhv%6%", "%hhv-6%", "%human herpesvirus 6%"),
         require_any_value=True,
     )
 
-    # Viral infection condition diagnoses
     INFLUENZA_A_DX = IndicatorSpec(
-        label="Influenza A diagnosis (condition)",
+        label="Influenza A diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(40483537,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                40483537,  # Influenza caused by Influenza A virus
+            )),
         ),
     )
 
     INFLUENZA_B_DX = IndicatorSpec(
-        label="Influenza B diagnosis (condition)",
+        label="Influenza B diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4266367,)),
-        ),
-    )
-
-    HEPATITIS_B_DX = IndicatorSpec(
-        label="Hepatitis B diagnosis (condition)",
-        kind=IndicatorKind.COND_ANY_RECORDED,
-        table="CDMPHI.condition_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4281232,)),
-        ),
-    )
-
-    HEPATITIS_C_DX = IndicatorSpec(
-        label="Hepatitis C diagnosis (condition)",
-        kind=IndicatorKind.COND_ANY_RECORDED,
-        table="CDMPHI.condition_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(197494,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                4080680,   # Influenza caused by Influenza B virus
+            )),
         ),
     )
 
     HEPATITIS_E_DX = IndicatorSpec(
-        label="Hepatitis E diagnosis (condition)",
+        label="Hepatitis E diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(45769824,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                45769824,  # Viral hepatitis E
+            )),
         ),
     )
 
     RSV_DX = IndicatorSpec(
-        label="Respiratory Syncytial Virus (RSV) diagnosis (condition)",
+        label="Respiratory syncytial virus (RSV) diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(437222,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                437222,    # Respiratory syncytial virus infection
+            )),
         ),
     )
 
     CMV_DX = IndicatorSpec(
-        label="Cytomegalovirus (CMV) diagnosis (condition)",
+        label="Cytomegalovirus (CMV) diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(440032,)),
-        ),
-    )
-
-    BRONCHOSCOPY = IndicatorSpec(
-        label="Bronchoscopy (any; descendants)",
-        kind=IndicatorKind.PROC_ANY_RECORDED,
-        table="CDMPHI.procedure_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(4032404,)),
-        ),
-    )
-
-    GI_BIOPSY = IndicatorSpec(
-        label="GI biopsy (any; descendants)",
-        kind=IndicatorKind.PROC_ANY_RECORDED,
-        table="CDMPHI.procedure_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(4002733,)),
-        ),
-    )
-
-    LIVER_BIOPSY = IndicatorSpec(
-        label="Liver biopsy (any; descendants)",
-        kind=IndicatorKind.PROC_ANY_RECORDED,
-        table="CDMPHI.procedure_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(4314001,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                440032,    # Cytomegalovirus infection
+            )),
         ),
     )
 
@@ -361,88 +301,61 @@ class ViralIndicator(Enum):
         ),
     )
 
+    # ATC class 21603127 (direct acting antivirals) also holds HIV, herpes, hepatitis and influenza drugs.
     OTHER_COVID_DAAS = IndicatorSpec(
-        label="Other COVID direct-acting antivirals (any; descendants)",
+        label="Other COVID-19 antiviral: molnupiravir",
         kind=IndicatorKind.DRUG_ANY_RECORDED,
         table="CDMPHI.drug_exposure",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(21603127,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                702536,    # molnupiravir
+            )),
         ),
     )
 
     ANY_COVID_ANTIVIRAL = IndicatorSpec(
-        label="Any COVID antiviral exposure (any; descendants of key antivirals)",
+        label="Any COVID-19 antiviral: remdesivir, nirmatrelvir or molnupiravir",
         kind=IndicatorKind.DRUG_ANY_RECORDED,
         table="CDMPHI.drug_exposure",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(37499271, 702530, 1748921, 21603127)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                37499271,  # remdesivir
+                702530,    # nirmatrelvir
+                702536,    # molnupiravir
+            )),
         ),
     )
 
     REPEATED_COVID_ANTIVIRAL = IndicatorSpec(
-        label="Repeated COVID antiviral treatment (>=2 courses, >=14d apart)",
+        label="Repeated COVID-19 antiviral treatment (>=2 courses, >=14d apart)",
         kind=IndicatorKind.DRUG_EPISODES_GAP,
         table="CDMPHI.drug_exposure",
-        # DRUG_EPISODES_GAP resolves ingredient NAMES -> RxNorm Ingredient concepts
-        # -> descendants; it ignores concepts_any_of, so the old concept-ID spec
-        # silently errored out ("requires rxnorm_ingredient_names") and this
-        # indicator was skipped.  Names cover the 4 main COVID antivirals (was:
-        # DESCENDANTS(37499271 remdesivir, 702530 nirmatrelvir, 1748921 ritonavir,
-        # 21603127 ATC direct-acting-antivirals class)).
-        rxnorm_ingredient_names=(
-            "REMDESIVIR", "NIRMATRELVIR", "RITONAVIR", "MOLNUPIRAVIR",
-        ),
+        rxnorm_ingredient_names=("REMDESIVIR", "NIRMATRELVIR", "MOLNUPIRAVIR"),
         episode_gap_days=14,
         min_episodes=2,
     )
 
-    SARS_COV2_ANTIBODY = IndicatorSpec(
-        label="SARS-CoV-2 antibody (IgG / related; direct measurement IDs)",
-        kind=IndicatorKind.MEAS_ANY_RECORDED,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(
-                3033147,   # SARS coronavirus IgG Ab [measurement]
-                40763481,  # SARS-CoV-2 IgG Ab
-                4206313,   # SARS-CoV-2 antibody
-                4132298,   # SARS-CoV-2 IgG
-                3031372,   # SARS-CoV-2 Ab
-                4196936,   # SARS-CoV-2 IgG Ab [quantitative]
-                4211116,   # SARS-CoV-2 IgG Ab [qualitative]
-            )),
-        ),
-        source_value_patterns=(
-            "%covid%antibod%", "%sars%antibod%", "%sars%igg%",
-            "%nucleocapsid%antibod%",
-        ),
-        require_any_value=True,
-    )
-
     RECURRENT_RESPIRATORY_INFECTION = IndicatorSpec(
-        label="Recurrent respiratory tract infections (>=2 episodes >=30d apart)",
+        label="Recurrent respiratory tract infections (>=2 episodes >=30d apart), without COVID-19",
         kind=IndicatorKind.COND_EPISODES_GAP,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
             ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
-                4103703,  # Upper respiratory tract infection
-                255848,   # Pneumonia
-                260139,   # Acute bronchitis
-                258780,   # Lower respiratory tract infection
+                4181583,   # Upper respiratory infection
+                4175297,   # Lower respiratory tract infection
+                255848,    # Pneumonia
+                260139,    # Acute bronchitis
             )),
         ),
+        exclude_ancestor_ids=COVID_RESPIRATORY_ANCESTORS,
+        exclude_concept_ids=UNSPECIFIED_VIRAL_PNEUMONIA,
         episode_gap_days=30,
         min_episodes=2,
     )
 
 
 VIRAL_INDICATOR_LIST = [
-    # ── Cluster-purified: SARS-CoV-2 persistence + herpesvirus reactivation only ──
-    # Removed: SARS_COV2_ANTIBODY (subsumed by v2 SPIKE_IGG / NUCLEOCAPSID_IGG / IGM)
-    # Removed: EBV_ANTIBODY (subsumed by v2 EBV_VCA_IGM + EBV_EARLY_ANTIGEN)
-    # Moved to immuno: INFLUENZA_A/B_DX, RSV_DX, HEPATITIS_E_DX,
-    #   RECURRENT_RESPIRATORY_INFECTION (acquired-immune-dysfunction markers)
-    # Moved to baseline_ext: HEPATITIS_B/C_DX (chronic comorbidity confounders)
-    # Dropped: BRONCHOSCOPY, GI_BIOPSY, LIVER_BIOPSY (workup-intensity proxies)
+    # ── SARS-CoV-2 persistence + herpesvirus reactivation only ──
     ViralIndicator.REPEATED_POS_SARS_COV2_TEST,
     # Persistent positivity (new) -- tighter reservoir-hypothesis operationalization
     ViralIndicator.PERSISTENT_POS_SARS_COV2_STRICT,
@@ -470,20 +383,6 @@ VIRAL_INDICATOR_LIST = [
 class ImmunoIndicator(Enum):
     """Immuno-inflammatory dysregulation indicators."""
 
-    # ELEV_CRP, ELEV_ESR removed 2026-07-17: replaced by the numeric-lab
-    # abnormal_any flags (CRP > 10 mg/L, ESR > 20 mm/hr).  The old
-    # MEAS_ELEVATED_OR_ANY binaries were availability-biased (fired on any value
-    # recorded without a reference range).  See f_lab_*_crp/esr_abnormal_any.
-    ELEV_FERRITIN = IndicatorSpec(
-        label="Systemic inflammation: Ferritin elevated (range_high if available; else any ferritin recorded)",
-        kind=IndicatorKind.MEAS_ELEVATED_OR_ANY,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("2276-4",)),
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4176561,)),
-        ),
-    )
-
     ANY_IL6 = IndicatorSpec(
         label="Cytokine activity: IL-6 measured (any result recorded) [measurement + observation]",
         kind=IndicatorKind.MEAS_OR_OBS_ANY,
@@ -505,6 +404,7 @@ class ImmunoIndicator(Enum):
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4225604,)),
         ),
         obs_concept_ids=(4216487,),
+        exclude_concept_ids=(46235360,),   # TNF receptor superfamily member 1A
         require_any_value=True,
     )
 
@@ -523,7 +423,7 @@ class ImmunoIndicator(Enum):
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("731-0",)),
+            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("731-0", "26474-7")),
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(37208689,)),
             ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(4254663,)),
         ),
@@ -535,7 +435,7 @@ class ImmunoIndicator(Enum):
         kind=IndicatorKind.MEAS_ANY_RECORDED,
         table="CDMPHI.measurement",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("751-8",)),
+            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("751-8", "26499-4")),
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4148615,)),
         ),
         require_any_value=True,
@@ -550,35 +450,17 @@ class ImmunoIndicator(Enum):
     )
 
     PERSISTENT_CRP = IndicatorSpec(
-        label="Repeated inflammatory labs: CRP persistently elevated (>=2 episodes >=30d apart)",
+        label="Repeated inflammatory labs: CRP > 10 mg/L in >=2 episodes >=30d apart",
         kind=IndicatorKind.MEAS_ELEV_EPISODES_GAP,
         table="CDMPHI.measurement",
         concepts_any_of=(
             ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("1988-5", "30522-7")),
             ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4208414,)),
         ),
+        elevated_above=10.0,
+        allowed_units=("mg/l", ""),
         episode_gap_days=30,
         min_episodes=2,
-    )
-
-    ANY_IL6_OBS = IndicatorSpec(
-        label="Cytokine activity: IL-6 observed (any result recorded) [OBSERVATION domain]",
-        kind=IndicatorKind.OBS_ANY_RECORDED,
-        table="CDMPHI.observation",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4150054,)),
-        ),
-        require_any_value=True,
-    )
-
-    ANY_TNFA_OBS = IndicatorSpec(
-        label="Cytokine activity: TNF-alpha observed (any result recorded) [OBSERVATION domain]",
-        kind=IndicatorKind.OBS_ANY_RECORDED,
-        table="CDMPHI.observation",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4216487,)),
-        ),
-        require_any_value=True,
     )
 
     NEUTROPHIL_ANTIBODY_OBS = IndicatorSpec(
@@ -591,17 +473,8 @@ class ImmunoIndicator(Enum):
         require_any_value=True,
     )
 
-    IMMUNE_RELATED_DX = IndicatorSpec(
-        label="Immune-related diagnoses: immune/inflammatory disorder codes (DESC of chosen ancestors)",
-        kind=IndicatorKind.COND_ANY_RECORDED,
-        table="CDMPHI.condition_occurrence",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(4098244, 443454, 433590)),
-        ),
-    )
-
     IMMUNOMOD_DRUGS = IndicatorSpec(
-        label="Immunomodulatory therapy: corticosteroids/DMARDs/biologics exposures (RxNorm ingredients)",
+        label="Immunomodulatory therapy: systemic corticosteroids, DMARDs, biologics and JAK inhibitors",
         kind=IndicatorKind.DRUG_INGREDIENT_DESC,
         table="CDMPHI.drug_exposure",
         rxnorm_ingredient_names=(
@@ -614,61 +487,56 @@ class ImmunoIndicator(Enum):
             "%prednisone%", "%dexamethasone%", "%methylprednisolone%",
             "%methotrexate%", "%hydroxychloroquine%", "%rituximab%", "%tocilizumab%",
         ),
+        exclude_source_patterns=LOCAL_DRUG_FORMS,
     )
 
-    SPECIALIST_VISITS = IndicatorSpec(
-        label="Specialist care: rheumatology/immunology visits (via PROVIDER.specialty)",
-        kind=IndicatorKind.VISIT_SPECIALTY_NAME,
-        table="CDMPHI.visit_occurrence",
-        specialty_name_patterns=("%rheumatolog%", "%immunolog%"),
-    )
-
-    # Bacterial infection condition diagnoses
     PNEUMONIA_DX = IndicatorSpec(
-        label="Pneumonia diagnosis (Chlamydophila/Mycoplasma) (condition)",
+        label="Pneumonia diagnosis, without COVID-19 pneumonia",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(255848,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                255848,    # Pneumonia
+            )),
         ),
+        exclude_ancestor_ids=COVID_RESPIRATORY_ANCESTORS,
+        exclude_concept_ids=UNSPECIFIED_VIRAL_PNEUMONIA,
     )
 
     LYME_DISEASE_DX = IndicatorSpec(
-        label="Lyme Disease (Borrelia burgdorferi) diagnosis (condition)",
+        label="Lyme disease diagnosis",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(440638,)),
+            ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
+                440638,    # Lyme disease
+            )),
         ),
     )
 
+    # Vaginal and skin candidiasis are left out: they are common without immunosuppression.
     OPPORTUNISTIC_INFECTION = IndicatorSpec(
-        label="Opportunistic infection (fungal, PCP, atypical) suggesting immunosuppression",
+        label="Opportunistic infection suggesting immunosuppression",
         kind=IndicatorKind.COND_ANY_RECORDED,
         table="CDMPHI.condition_occurrence",
         concepts_any_of=(
-            # NOTE: 437663 was previously listed here mislabeled as "Aspergillosis";
-            # audit confirmed it is the OMOP "Fever" concept, which over-fired the
-            # indicator (~5% prevalence). Removed. A real Aspergillosis ancestor
-            # is not yet included -- track as follow-up if needed.
             ConceptSpec(kind=ConceptSourceKind.DESCENDANTS, ancestor_ids=(
-                433701,   # Candidiasis
-                4140111,  # Toxoplasmosis
-                432584,   # Cryptococcosis
-                440704,   # Histoplasmosis
+                29735,     # Candidiasis of mouth
+                28974,     # Candidiasis of the esophagus
+                260041,    # Candidiasis of lung
+                4331364,   # Candidemia
+                440653,    # Toxoplasmosis
+                440035,    # Cryptococcosis
+                433134,    # Histoplasmosis
+                434281,    # Aspergillosis
+                438350,    # Pneumocystosis
             )),
         ),
     )
 
 
 IMMUNO_INDICATOR_LIST = [
-    # ── Cluster-purified: autoimmunity + cytokine/complement activation ──
-    # Removed: ELEV_CRP, ELEV_ESR, ELEV_FERRITIN (numeric quant stream preferred;
-    #   f_lab_*_crp/esr/ferritin_abnormal_any subsumes elevated-flag)
-    # Removed: SPECIALIST_VISITS (subsumed by v2 RHEUMATOLOGY_VISIT + IMMUNOLOGY_VISIT)
-    # Removed: IMMUNE_RELATED_DX (subsumed by v2 NEW_RHEUM_DX, more specific)
-    # Removed: ANY_IL6_OBS, ANY_TNFA_OBS (merged into ANY_IL6 / ANY_TNFA
-    #   via obs_concept_ids — single cross-domain indicator now)
+    # ── autoimmunity + cytokine/complement activation ──
     # Cytokines (now cross-domain: measurement + observation)
     ImmunoIndicator.ANY_IL6,
     ImmunoIndicator.ANY_TNFA,
@@ -701,38 +569,6 @@ IMMUNO_INDICATOR_LIST = [
 class EndoIndicator(Enum):
     """Endothelial dysfunction and immune thrombosis indicators."""
 
-    # THROMBOTIC_EVENTS removed 2026-07-17: v2 replaced it with DVT_PE +
-    # ARTERIAL_THROMBOSIS (MI + stroke).  Its post-acute role is now carried by
-    # the f_comp_td_unresolved_thrombosis composite (dvt_pe + arterial_thrombosis).
-    MICROVASCULAR_INJURY = IndicatorSpec(
-        label="Endothelial dysfunction & immune thrombosis: Microvascular injury",
-        kind=IndicatorKind.COND_NAME_PATTERN,
-        table="CDMPHI.condition_occurrence",
-        concept_name_patterns=(
-            "%THROMBOPHLEBITIS%",
-            "%MICROVASCULAR%",
-            "%SMALL VESSEL%",
-            "%ISCHEMIC%",
-            "%ACRAL ISCHEM%",
-        ),
-        notes="Pattern matching is a broad proxy; under-coding likely",
-    )
-
-    # COAG_ACTIVATION_ANY, COAG_DDIMER_ELEV_PROXY removed 2026-07-17: d-dimer
-    # elevation now lives in the numeric-lab stream (f_lab_*_ddimer_abnormal_any).
-    # (Both also carried LOINC 71425-3 = NT-proBNP, a wrong-analyte code, 0 rows.)
-    PLATELETS_ANY = IndicatorSpec(
-        label="Platelet count available",
-        kind=IndicatorKind.MEAS_NUMERIC_ANY,
-        table="CDMPHI.measurement",
-        concepts_any_of=(
-            ConceptSpec(kind=ConceptSourceKind.LOINC_CODES, loinc_codes=("777-3", "26515-7")),
-            ConceptSpec(kind=ConceptSourceKind.DIRECT_IDS, direct_ids=(4267147,)),
-        ),
-        source_value_patterns=("%platelet%count%", "%plt%"),
-        notes="Availability only (numeric recorded); 777-3 is high-volume Platelet count LOINC",
-    )
-
     # COMPLEMENT_ACTIVITY removed 2026-07-17: superseded by the EnhImmuno
     # complement panel (C3/C4/CH50 ordered).  Its LOINC 11572-5 was actually RF.
     ANTICOAG_THERAPY = IndicatorSpec(
@@ -748,6 +584,7 @@ class EndoIndicator(Enum):
             "%heparin%", "%warfarin%", "%apixaban%", "%eliquis%",
             "%rivaroxaban%", "%xarelto%", "%enoxaparin%", "%lovenox%",
         ),
+        exclude_source_patterns=HEPARIN_LINE_SOLUTIONS,
         notes="Uses ingredient name matching + descendants (RxNorm); validate locally",
     )
 
@@ -760,7 +597,6 @@ class EndoIndicator(Enum):
             "%THERAPEUTIC PLASMA EXCHANGE%",
             "%PLASMA EXCHANGE%",
         ),
-        source_value_patterns=("%apheresis%", "%plasmapheresis%", "%plasma exchange%"),
         notes="Low frequency but specific; validate concept set locally",
     )
 
@@ -785,21 +621,13 @@ class EndoIndicator(Enum):
             "DALTEPARIN", "FONDAPARINUX",
         ),
         min_count_per_person=2,
+        exclude_source_patterns=HEPARIN_LINE_SOLUTIONS,
         notes="Row-count proxy for data richness; ingredient descendants via RxNorm",
     )
 
 
 ENDO_INDICATOR_LIST = [
-    # ── Cluster-purified: thrombo-inflammation + vascular/cardiac/renal injury ──
-    # Removed: THROMBOTIC_EVENTS (subsumed by v2 DVT_PE + ARTERIAL_THROMBOSIS)
-    # Removed: MICROVASCULAR_INJURY (subsumed by v2 AKI_DIAGNOSIS + PROTEINURIA_DX
-    #   + MYOCARDITIS_PERICARDITIS)
-    # Removed: COAG_ACTIVATION_ANY, PLATELETS_ANY (availability-only flags;
-    #   numeric quant f_lab_*_ddimer/platelets_* preferred)
-    # Removed: COAG_DDIMER_ELEV_PROXY (numeric f_lab_*_ddimer_abnormal_any
-    #   subsumes elevated-threshold flag)
-    # Removed: COMPLEMENT_ACTIVITY (retired — wrong LOINC 11572-5 = RF;
-    #   C3/C4/CH50 fully handled by EnhImmuno complement indicators)
+    # ── thrombo-inflammation + vascular/cardiac/renal injury ──
     EndoIndicator.ANTICOAG_THERAPY,
     EndoIndicator.APHERESIS,
     EndoIndicator.REPEATED_DDIMER_TESTING,

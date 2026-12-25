@@ -25,6 +25,7 @@ The module does no file I/O; scripts/run_nested.py and scripts/nested_tables.py 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
@@ -39,10 +40,14 @@ from pasc.modeling.pipeline import (
 )
 
 NESTED_CONFIGS = ("mechsig_all", "mechsig_viral", "mechsig_immuno", "mechsig_endo",
-                  "mechsig_all_no_td", "mechsig_all_no_eng")
+                  "mechsig_all_no_td", "mechsig_all_no_eng", "mechsig_all_sym")
 NESTED_REFERENCE = {c: ABLATION_REFERENCE[c] for c in NESTED_CONFIGS}   # mechanism config -> clinical config
 SET_LABEL = {"mechsig_all": "combined", "mechsig_viral": "viral", "mechsig_immuno": "immuno",
-             "mechsig_endo": "endo", "mechsig_all_no_td": "combined_no_td", "mechsig_all_no_eng": "combined_no_eng"}
+             "mechsig_endo": "endo", "mechsig_all_no_td": "combined_no_td", "mechsig_all_no_eng": "combined_no_eng",
+             "mechsig_all_sym": "combined_sym"}
+# fitted in the main run, so their saved files must exist; the other configurations need no main run
+MAIN_RUN_CONFIGS = ("baseline_ext", "baseline_ext_no_td", "baseline_ext_no_eng",
+                    "mechsig_all", "mechsig_all_no_td", "mechsig_all_no_eng")
 ARMS = ("A", "B", "C")
 ARM_NAME = {"A": "baseline", "B": "nested", "C": "all_candidates"}
 ARM_FILE = {"A": "armA", "B": "nested", "C": "allcand"}   # <prefix>_<config>.csv, <prefix>_columns_<config>.json
@@ -54,6 +59,23 @@ ABSOLUTE_COLUMNS = ["estimator", "window", "model", "metric", "median", "q25", "
 
 
 # ---------------------------------------------------------------------------- building blocks
+
+def check_candidate_pool(config: str, n_columns: int, saved_iterations) -> bool:
+    """Compare the number of candidate columns with the one the main run recorded in ``saved_iterations``.
+
+    Returns False if the main run did not fit ``config`` and does not have to; raises ValueError if the file of a
+    configuration of ``MAIN_RUN_CONFIGS`` is missing or if the numbers differ.
+    """
+    if not Path(saved_iterations).exists():
+        if config in MAIN_RUN_CONFIGS:
+            raise ValueError(f"missing main-run reference {saved_iterations}")
+        return False
+    n_saved = int(pd.read_csv(saved_iterations, usecols=["n_features_initial"])["n_features_initial"].iloc[0])
+    if n_saved != n_columns:
+        raise ValueError(f"{config}: {n_columns} available columns but the main run recorded "
+                         f"n_features_initial={n_saved}; the parquet or the config builder has drifted")
+    return True
+
 
 def split_rows(y, seed: int):
     """(train_idx, test_idx, bal_idx) of the main pipeline's split; bal_idx indexes into train_idx.
@@ -544,6 +566,14 @@ def shap_top_features(shap: pd.DataFrame, mech_columns: set, n_splits: int, top:
     agg.insert(0, "rank", range(1, len(agg) + 1))
     agg["is_mechanism"] = agg.feature.isin(mech_columns)
     return agg[["rank", "feature", "is_mechanism", "mean_abs_shap_over_splits", "n_splits_selected"]]
+
+
+def planned_runs():
+    """(estimator, stratum, configuration, arm) of every run of ``hpc/submit_nested.sh all``, six windows each."""
+    full = ([("all", ref, "A") for ref in dict.fromkeys(NESTED_REFERENCE.values())]
+            + [("all", c, "B") for c in NESTED_CONFIGS] + [("all", "mechsig_all", "C")])
+    periods = [(s, c, arm) for s in ("early", "late") for c, arm in (("baseline_ext", "A"), ("mechsig_all", "B"))]
+    return [(est, *run) for est in ("RF", "LGBM") for run in full + periods]
 
 
 # ---------------------------------------------------------------------------- symptom groups (Table S17)

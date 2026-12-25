@@ -65,8 +65,8 @@ from pasc.config.paths import (  # noqa: E402
 )
 from pasc.analysis.nested import (  # noqa: E402
     ABSOLUTE_COLUMNS, ARM_FILE, CHECK_COLUMNS, LONG_COLUMNS, absolute_medians, long_table,
-    mechanism_counts_per_split, paired_vs_reference, selection_frequency, shap_mechanism_share, shap_top_features,
-    verify_nested_pairs, SUBTYPE_CONFIGS, SUBTYPE_GROUPS, subtype_per_split, subtype_summary,
+    mechanism_counts_per_split, paired_vs_reference, planned_runs, selection_frequency, shap_mechanism_share,
+    shap_top_features, verify_nested_pairs, SUBTYPE_CONFIGS, SUBTYPE_GROUPS, subtype_per_split, subtype_summary,
 )
 from pasc.analysis.period import window_sort_key  # noqa: E402
 
@@ -315,6 +315,9 @@ def main():
 
     comp = (rows.groupby(["model", "stratum", "config", "arm", "feature_window"]).iteration.nunique()
             .unstack("feature_window").reindex(columns=WINDOWS))
+    if not args.smoke:                     # a planned run without any row on disk counts as 0 splits
+        planned = pd.MultiIndex.from_tuples(planned_runs(), names=comp.index.names)
+        comp = comp.reindex(planned.union(comp.index))
     print("Splits on disk per estimator, stratum, configuration, arm and window:")
     print(comp.fillna(0).astype(int).to_string())
     if args.require_complete and (comp.fillna(0) != N_SPLITS).any().any():

@@ -4,8 +4,9 @@ import pandas as pd
 import pytest
 
 from pasc.analysis.nested import (
-    LONG_COLUMNS, NESTED_REFERENCE, SET_LABEL, absolute_medians, columns_record, long_table, mechanism_candidates,
-    mechanism_counts_per_split, nested_row_columns, nested_rows, paired_vs_reference, run_nested_split,
+    LONG_COLUMNS, NESTED_CONFIGS, NESTED_REFERENCE, SET_LABEL, absolute_medians, check_candidate_pool, columns_record,
+    long_table, mechanism_candidates,
+    mechanism_counts_per_split, nested_row_columns, nested_rows, paired_vs_reference, planned_runs, run_nested_split,
     selection_frequency, shap_mechanism_share, shap_top_features, split_rows, verify_nested_pairs,
     SUBTYPE_GROUPS, SUBTYPE_PER_SPLIT_COLUMNS, SUBTYPE_SUMMARY_COLUMNS, subtype_blocklist_from_source,
     subtype_per_split, subtype_summary,
@@ -23,6 +24,21 @@ SMALL_RF_GRID = {"n_estimators": [50], "max_depth": [5, None], "min_samples_leaf
 TINY_LGBM = dict(param_grid={"learning_rate": [0.1], "num_leaves": [7], "min_child_samples": [10]}, max_estimators=50)
 
 
+def test_candidate_pool_is_compared_with_the_main_run_where_it_was_fitted(tmp_path):
+    saved = tmp_path / "iterations.csv"
+    pd.DataFrame({"n_features_initial": [12, 12]}).to_csv(saved, index=False)
+    for config in NESTED_CONFIGS:
+        assert check_candidate_pool(config, 12, saved)
+        with pytest.raises(ValueError, match="drifted"):
+            check_candidate_pool(config, 13, saved)
+    missing = tmp_path / "none.csv"
+    for config in ("mechsig_all_sym", "mechsig_viral", "mechsig_immuno", "mechsig_endo"):
+        assert not check_candidate_pool(config, 12, missing)
+    for config in ("mechsig_all", "mechsig_all_no_td", *set(NESTED_REFERENCE.values())):
+        with pytest.raises(ValueError, match="missing main-run reference"):
+            check_candidate_pool(config, 12, missing)
+
+
 def _synthetic(n=700, seed=7):
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 8)).astype(np.float32)
@@ -37,11 +53,11 @@ def test_mechanism_candidates_follow_the_config_builder():
     families = {
         "antony_comorbidities": ["f_comor_a"], "antony_symptoms": ["f_sym_x"], "antony_drugs": ["f_drug_d"],
         "antony_demographics": ["f_age"], "antony_treatment": ["f_tx_los"],
-        "ext_features": ["f_ext_bmi_last"], "engagement_controls": ["f_eng_has_pcp_pre_index"],
+        "ext_features": ["f_ext_bmi_last"], "engagement_controls": ["f_eng_n_encounters_pre_index_1y"],
         "mechsig_viral": ["f_ind_viral_a"], "mechsig_immuno": ["f_ind_immuno_b"], "mechsig_endo": ["f_ind_endo_c"],
         "mechsig_exploratory": [], "numeric_labs": ["f_lab_w0_90_crp_peak"], "cbc_indices": [],
         "lab_trajectories": [], "temporal_trends": [],
-        "composites": ["f_comp_td_multisystem_late"], "cross_window_summaries": [],
+        "composites": ["f_comp_td_multisystem_late"], "symptom_proxies": ["f_comp_gi_endoscopy"], "cross_window_summaries": [],
     }
     configs = build_enhanced_model_configs(families)
     for cfg, ref in NESTED_REFERENCE.items():
@@ -187,7 +203,7 @@ def test_subtype_blocklist_is_read_from_the_subtype_script():
     blocklist, resolve = subtype_blocklist_from_source(source)
     assert set(blocklist) == set(SUBTYPE_GROUPS)
     cols = ["f_age", "f_sym_hpo_dyspnea", "f_sym_hpo_cough", "f_sym_hpo_chest_pain", "f_ext_sym_palpitations",
-            "f_ext_sym_tachycardia", "f_comor_chronic_pulm", "f_ind_enh_w0_90_viral_resp_dx_any",
+            "f_ext_sym_tachycardia", "f_comor_chronic_pulm", "f_ind_sym_w0_90_resp_dx_any",
             "f_comp_td_post_acute_respiratory", "f_comp_td_post_acute_respiratory_n_windows"]
     assert resolve("cardiorespiratory", cols) == sorted(cols[1:])         # regex entries match window labels
     with pytest.raises(RuntimeError):                                        # a silent miss is refused
@@ -215,3 +231,12 @@ def test_subtype_tables_pair_arms_and_count_splits_without_mechanism_columns():
     bad.loc[bad.index[-1], "auroc"] = 0.84                                   # no mechanism column, yet B != A
     with pytest.raises(AssertionError):
         subtype_per_split(bad)
+
+
+def test_planned_runs_cover_every_configuration_with_both_estimators():
+    runs = planned_runs()
+    assert len(runs) == len(set(runs)) == 2 * (3 + 7 + 1 + 4)
+    for est in ("RF", "LGBM"):
+        assert {c for e, s, c, a in runs if (e, s, a) == (est, "all", "B")} == set(NESTED_REFERENCE)
+        assert {c for e, s, c, a in runs if (e, s, a) == (est, "all", "A")} == set(NESTED_REFERENCE.values())
+    assert NESTED_REFERENCE["mechsig_all_sym"] == "baseline_ext"
