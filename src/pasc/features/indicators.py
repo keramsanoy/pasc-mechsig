@@ -107,7 +107,7 @@ class ViralIndicator(Enum):
     )
 
     REPEATED_POS_SARS_COV2_TEST = IndicatorSpec(
-        label="Repeated positive PCR/antigen tests (>=2 positives)",
+        label="Repeated positive PCR tests (>=2 positives)",
         kind=IndicatorKind.MEAS_REPEAT_AT_LEAST_N,
         table="CDMPHI.measurement",
         concepts_any_of=(
